@@ -12,6 +12,7 @@ local live = {}
 -- before it still file under their own session, so they show up then.
 local focused = { session = "", task = MAIN_TASK }
 local buf, win
+local revisions = {}
 
 local STATUS_MARKERS = {
   completed = { "[✓]", "todo_completed" },
@@ -106,6 +107,8 @@ end
 
 local function store(sid, task, items)
   todos[sid] = todos[sid] or {}
+  revisions[sid] = revisions[sid] or {}
+  revisions[sid][task] = (revisions[sid][task] or 0) + 1
   todos[sid][task] = items
   if sid == focused.session and task == focused.task then
     sync_panel()
@@ -173,7 +176,8 @@ maki.api.register_tool({
 
   handler = function(input, ctx)
     local items = input.todos or {}
-    store(ctx:session_id() or "", ctx:task_id(), items)
+    local sid = ctx:session_id() or ""
+    store(sid, ctx:task_id(), items)
     return #items == 0 and "Todos cleared" or ""
   end,
 })
@@ -188,19 +192,66 @@ end
 
 maki.keymap.set("n", "<C-t>", toggle, { desc = "Toggle todo panel" })
 
+maki.api.create_autocmd("TodoRead", {
+  callback = function(ev)
+    local data = ev.data
+    local items = items_of(data.session_id, data.task_id)
+    local copy = {}
+    for i, item in ipairs(items) do
+      copy[i] = { content = item.content, status = item.status, priority = item.priority }
+    end
+    data.items = copy
+    data.revision = revisions[data.session_id] and revisions[data.session_id][data.task_id] or 0
+  end,
+})
+
+maki.api.create_autocmd("TodoUpdate", {
+  callback = function(ev)
+    local data = ev.data
+    local sid, task = data.session_id, data.task_id
+    if not sid or not task or type(data.items) ~= "table" then
+      data.error = "Invalid todo update"
+      return
+    end
+    local current = revisions[sid] and revisions[sid][task] or 0
+    if data.revision ~= current then
+      data.error = "Todos changed; reopen the editor"
+      return
+    end
+    for _, item in ipairs(data.items) do
+      if type(item) ~= "table" or type(item.content) ~= "string" or item.content == ""
+        or not STATUS_MARKERS[item.status]
+        or (item.priority and item.priority ~= "high" and item.priority ~= "medium" and item.priority ~= "low") then
+        data.error = "Invalid todo item"
+        return
+      end
+    end
+    store(sid, task, data.items)
+    data.revision = revisions[sid][task]
+  end,
+})
+
 maki.api.create_autocmd("TurnStart", {
   callback = function(ev)
     live[ev.data.session_id] = true
   end,
 })
 
--- Subagents run inside the parent's turn, so its end clears their lists too.
 maki.api.create_autocmd({ "TurnEnd", "SessionReset", "SessionEnd" }, {
   callback = function(ev)
     local sid = ev.data and ev.data.session_id or ""
-    todos[sid], hidden[sid] = nil, nil
-    if ev.event ~= "TurnEnd" then
-      live[sid] = nil
+    if ev.event == "TurnEnd" then
+      if todos[sid] then
+        for task in pairs(todos[sid]) do
+          if task ~= MAIN_TASK then
+            todos[sid][task] = nil
+            revisions[sid][task] = nil
+          end
+        end
+      end
+      hidden[sid] = nil
+    else
+      todos[sid], hidden[sid], revisions[sid], live[sid] = nil, nil, nil, nil
     end
     if sid == focused.session then
       sync_panel()
