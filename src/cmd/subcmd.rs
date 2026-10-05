@@ -15,7 +15,7 @@ use maki_config::providers::{
 use maki_providers::provider::fetch_all_models;
 use maki_providers::spec::Owner;
 use maki_providers::{ProviderData, catalog_providers};
-use maki_providers::{copilot_auth, openai_auth, plugin, xai_auth};
+use maki_providers::{copilot_auth, custom, openai_auth, plugin, xai_auth};
 use maki_storage::StateDir;
 use maki_storage::auth::ProviderCredentials;
 use maki_storage::auth::{
@@ -34,6 +34,12 @@ const UNCONFIGURED: &str = " ";
 const PLAN_PREVIEW_PATH: &str = "plan.md";
 
 pub fn auth_login(provider: Option<&str>, storage: &StateDir) -> Result<()> {
+    if let Some(slug) = provider.map(slugify)
+        && let Some(profiles) = custom::profile(&slug)?
+    {
+        (profiles.login)(storage, &slug)?;
+        return Ok(());
+    }
     match provider {
         Some("openai") => openai_auth::login(storage)?,
         Some("xai") => xai_auth::login(storage)?,
@@ -205,7 +211,7 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
     });
     for (slug, def) in custom {
         let display = def.display_name.clone().unwrap_or_else(|| slug.clone());
-        rows.push((mark(saved(slug)), slug.clone(), display, None));
+        rows.push((mark(saved(slug) || load_tokens(storage, slug).is_some()), slug.clone(), display, None));
     }
     for cat in catalog_providers() {
         let (slug, display) = (cat.slug.clone(), cat.display_name.clone());
@@ -444,6 +450,10 @@ fn prompt_api_key(url: Option<&str>, display_name: &str, optional: bool) -> Resu
 
 pub fn auth_logout(provider: &str, storage: &StateDir) -> Result<()> {
     let slug = slugify(provider);
+    if let Some(profiles) = custom::profile(&slug)? {
+        (profiles.logout)(storage, &slug)?;
+        return Ok(());
+    }
     match provider {
         "openai" => openai_auth::logout(storage)?,
         "xai" => xai_auth::logout(storage)?,
@@ -545,7 +555,14 @@ pub fn auth_status(storage: &StateDir) -> Result<()> {
             continue;
         }
         let display = def.display_name.as_deref().unwrap_or(slug);
-        if let Some(creds) = load_provider_credentials(storage, slug) {
+        if load_tokens(storage, slug).is_some() {
+            println!("  \x1b[32m✓\x1b[0m {:<14} {} (oauth)", slug, display);
+        } else if def.profile_of.is_some() {
+            println!(
+                "  \x1b[31m✗\x1b[0m {:<14} {} (run: maki auth login {})",
+                slug, display, slug
+            );
+        } else if let Some(creds) = load_provider_credentials(storage, slug) {
             println!(
                 "  \x1b[32m✓\x1b[0m {:<14} {} (key: {})",
                 slug,

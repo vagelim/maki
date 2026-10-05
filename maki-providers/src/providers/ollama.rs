@@ -42,6 +42,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     build: Build::Native(Native {
         new: create,
         with_auth: create_with_auth,
+        profiles: None,
     }),
     aperture: Some(ApertureRoute {
         path_prefix: DEFAULT_PATH_PREFIX,

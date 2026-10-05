@@ -249,8 +249,9 @@ fn apply_plan_fast(
     fast: bool,
     auth: &ResolvedAuth,
     info: Option<&PlanModelInfo>,
+    slug: &str,
 ) {
-    let complete = model_registry::discovery_complete(&CONFIG.slug);
+    let complete = model_registry::discovery_complete(slug);
     if fast && supports_plan_fast(Some(auth), info, complete) == FastSupport::Supported {
         body["service_tier"] = FAST_SERVICE_TIER.into();
     }
@@ -305,6 +306,7 @@ pub struct OpenAi {
     auth: Arc<Mutex<ResolvedAuth>>,
     /// The stored OAuth tokens `auth` was built from, `None` for an API key.
     tokens: Arc<Mutex<Option<OAuthTokens>>>,
+    slug: Arc<str>,
     storage: Option<StateDir>,
     system_prefix: Option<String>,
     /// Env / `providers.toml` override for the platform API, resolved once at
@@ -315,28 +317,43 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub fn new(timeouts: crate::providers::Timeouts) -> Result<Self, AgentError> {
+        Self::new_for(super::SLUG, timeouts)
+    }
+
+    pub(crate) fn new_for(
+        slug: &str,
+        timeouts: crate::providers::Timeouts,
+    ) -> Result<Self, AgentError> {
         let storage = StateDir::resolve()?;
-        let (resolved, tokens) = auth::resolve(&storage)?;
-        let compat = OpenAiCompatProvider::new(&CONFIG, timeouts);
-        Ok(Self {
-            resolved_base_url: resolve_openai_base_url(),
-            compat,
-            auth: Arc::new(Mutex::new(resolved)),
-            tokens: Arc::new(Mutex::new(tokens)),
-            storage: Some(storage),
-            system_prefix: None,
-        })
+        let (resolved, tokens) = auth::resolve_for(&storage, slug)?;
+        let mut provider = Self::with_auth_for(slug, Arc::new(Mutex::new(resolved)), timeouts);
+        *provider.tokens.lock().unwrap() = tokens;
+        provider.storage = Some(storage);
+        Ok(provider)
     }
 
     pub(crate) fn with_auth(
         auth: Arc<Mutex<ResolvedAuth>>,
         timeouts: crate::providers::Timeouts,
     ) -> Self {
+        Self::with_auth_for(super::SLUG, auth, timeouts)
+    }
+
+    pub(crate) fn with_auth_for(
+        slug: &str,
+        auth: Arc<Mutex<ResolvedAuth>>,
+        timeouts: crate::providers::Timeouts,
+    ) -> Self {
+        let config = OpenAiCompatConfig {
+            slug: Cow::Owned(slug.to_owned()),
+            ..CONFIG.clone()
+        };
         Self {
-            resolved_base_url: resolve_openai_base_url(),
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
+            resolved_base_url: resolve_openai_base_url_for(slug),
+            compat: OpenAiCompatProvider::new(config, timeouts),
             auth,
             tokens: Arc::default(),
+            slug: Arc::from(slug),
             storage: None,
             system_prefix: None,
         }
@@ -351,8 +368,16 @@ impl OpenAi {
         self.auth.lock().unwrap().clone()
     }
 
+    /// A `profile_of` account authenticates through its own OAuth tokens only,
+    /// never the default account's API key.
+    fn is_profile(&self) -> bool {
+        &*self.slug != super::SLUG
+    }
+
     fn is_oauth(&self) -> bool {
-        self.storage.as_ref().is_some_and(auth::is_oauth)
+        self.storage
+            .as_ref()
+            .is_some_and(|dir| auth::is_oauth_for(dir, &self.slug))
     }
 
     /// Installs the result inside the closure so a dropped caller still leaves it in use.
@@ -363,23 +388,19 @@ impl OpenAi {
         let rejected = self.auth.lock().unwrap().access_token().map(str::to_owned);
         let shared = Arc::clone(&self.auth);
         let held = Arc::clone(&self.tokens);
+        let slug = Arc::clone(&self.slug);
         smol::unblock(move || {
-            match refreshed_tokens(
-                &storage,
-                auth::PROVIDER,
-                rejected.as_deref(),
-                auth::refresh_tokens,
-            ) {
+            match refreshed_tokens(&storage, &slug, rejected.as_deref(), auth::refresh_tokens) {
                 Ok(fresh) => {
-                    *shared.lock().unwrap() = auth::build_oauth_resolved(&fresh)?;
+                    *shared.lock().unwrap() = auth::build_oauth_resolved_for(&slug, &fresh)?;
                     *held.lock().unwrap() = Some(fresh);
                     Ok(())
                 }
                 Err(e) if e.is_retryable() => Err(e),
                 Err(e) => {
                     warn!(error = %e, "OpenAI OAuth refresh failed, clearing stale tokens");
-                    let _ = maki_storage::auth::delete_tokens(&storage, auth::PROVIDER);
-                    if let Ok((fallback, tokens)) = auth::resolve(&storage) {
+                    let _ = maki_storage::auth::delete_tokens(&storage, &slug);
+                    if let Ok((fallback, tokens)) = auth::resolve_for(&storage, &slug) {
                         *shared.lock().unwrap() = fallback;
                         *held.lock().unwrap() = tokens;
                     }
@@ -396,12 +417,12 @@ impl OpenAi {
         let Some(storage) = self
             .storage
             .as_ref()
-            .filter(|s| needs_refresh(s, auth::PROVIDER, self.tokens.lock().unwrap().as_ref()))
+            .filter(|s| needs_refresh(s, &self.slug, self.tokens.lock().unwrap().as_ref()))
         else {
             return Ok(());
         };
         match self.refresh_oauth().await {
-            Err(e) if !e.is_retryable() => auth::resolve(storage)
+            Err(e) if !e.is_retryable() => auth::resolve_for(storage, &self.slug)
                 .map(drop)
                 .map_err(|e| AgentError::api(UNAUTHORIZED_STATUS, e.to_string())),
             result => result,
@@ -426,9 +447,14 @@ impl OpenAi {
     fn codex_auth(&self) -> Result<ResolvedAuth, AgentError> {
         // Prefer OAuth tokens for the ChatGPT Coding Plan backend.
         if let Some(storage) = self.storage.as_ref()
-            && let Some(tokens) = maki_storage::auth::load_tokens(storage, auth::PROVIDER)
+            && let Some(tokens) = maki_storage::auth::load_tokens(storage, &self.slug)
         {
-            return auth::build_coding_plan_resolved(&tokens);
+            return auth::build_coding_plan_resolved_for(&self.slug, &tokens);
+        }
+        if self.is_profile() && self.storage.is_some() {
+            return Err(AgentError::Config {
+                message: format!("not authenticated, run `maki auth login {}`", self.slug),
+            });
         }
         // Fall back to standard API key via the Responses API. Env /
         // providers.toml base_url overrides the platform API only, never the
@@ -517,9 +543,9 @@ fn parse_usage(response: &str) -> Result<ProviderUsage, AgentError> {
     Ok(usage)
 }
 
-fn resolve_openai_base_url() -> Option<String> {
+fn resolve_openai_base_url_for(slug: &str) -> Option<String> {
     let config = maki_config::providers::ProvidersConfig::load();
-    maki_config::providers::configured_base_url(super::SLUG, config.get(super::SLUG))
+    maki_config::providers::configured_base_url(slug, config.get(slug))
 }
 
 // Codex models and GPT-6 drop `minimal` and never take an explicit "none", so
@@ -557,8 +583,7 @@ impl Provider for OpenAi {
             let mut buf = String::new();
             let system = super::super::with_prefix(&self.system_prefix, system, &mut buf);
 
-            let discovered =
-                model_registry::provider_info::<PlanModelInfo>(&CONFIG.slug, &model.id);
+            let discovered = model_registry::provider_info::<PlanModelInfo>(&self.slug, &model.id);
             let plan_dialect = discovered
                 .as_deref()
                 .map(PlanModelInfo::dialect)
@@ -578,7 +603,13 @@ impl Provider for OpenAi {
                             model,
                             &dialect,
                         );
-                        apply_plan_fast(&mut body, opts.fast, &codex_auth, discovered.as_deref());
+                        apply_plan_fast(
+                            &mut body,
+                            opts.fast,
+                            &codex_auth,
+                            discovered.as_deref(),
+                            &self.slug,
+                        );
                         super::responses::do_stream(
                             self.compat.client(),
                             model,
@@ -663,7 +694,8 @@ impl Provider for OpenAi {
             let Some(storage) = self.storage.clone() else {
                 return Ok(());
             };
-            let (resolved, tokens) = smol::unblock(move || auth::resolve(&storage)).await?;
+            let slug = Arc::clone(&self.slug);
+            let (resolved, tokens) = smol::unblock(move || auth::resolve_for(&storage, &slug)).await?;
             *self.auth.lock().unwrap() = resolved;
             *self.tokens.lock().unwrap() = tokens;
             debug!("reloaded OpenAI auth from storage");
@@ -679,11 +711,11 @@ impl Provider for OpenAi {
             return;
         }
         let auth = self.codex_auth().ok();
-        let info = model_registry::provider_info::<PlanModelInfo>(&CONFIG.slug, &model.id);
+        let info = model_registry::provider_info::<PlanModelInfo>(&self.slug, &model.id);
         model.supports_fast_override = Some(supports_plan_fast(
             auth.as_ref(),
             info.as_deref(),
-            model_registry::discovery_complete(&CONFIG.slug),
+            model_registry::discovery_complete(&self.slug),
         ));
         if let Some(context_window) = coding_plan_context_window(&model.id) {
             model.context_window = model.context_window.min(context_window);
@@ -699,6 +731,36 @@ mod tests {
     use super::super::responses;
     use super::*;
     use crate::ThinkingConfig;
+
+    const PROFILE_SLUG: &str = "openai-work";
+
+    #[test_case(crate::providers::openai::SLUG ; "default")]
+    #[test_case(PROFILE_SLUG ; "profile")]
+    fn native_provider_tracks_its_slug(slug: &str) {
+        let provider = OpenAi::with_auth_for(
+            slug,
+            Arc::new(Mutex::new(ResolvedAuth::withheld())),
+            crate::providers::Timeouts::default(),
+        );
+        assert_eq!(&*provider.slug, slug);
+        assert_eq!(provider.compat.config().slug, slug);
+        assert_eq!(
+            provider.is_profile(),
+            slug != crate::providers::openai::SLUG
+        );
+    }
+
+    #[test]
+    fn profile_without_tokens_cannot_use_api_key_fallback() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut provider = OpenAi::with_auth_for(
+            PROFILE_SLUG,
+            Arc::new(Mutex::new(ResolvedAuth::withheld())),
+            crate::providers::Timeouts::default(),
+        );
+        provider.storage = Some(StateDir::from_path(temp.path().to_path_buf()));
+        assert!(provider.codex_auth().is_err());
+    }
 
     #[test_case("gpt-5.6-luna")]
     #[test_case("gpt-5.6-terra")]
@@ -979,7 +1041,7 @@ mod tests {
         let auth = plan_auth(true, current_account);
         assert_eq!(supports_plan_fast(Some(&auth), Some(&info), true), expected);
         let mut body = json!({});
-        apply_plan_fast(&mut body, true, &auth, Some(&info));
+        apply_plan_fast(&mut body, true, &auth, Some(&info), super::super::SLUG);
         assert_eq!(
             body["service_tier"].as_str(),
             (expected == FastSupport::Supported).then_some(FAST_SERVICE_TIER)
@@ -1016,7 +1078,7 @@ mod tests {
             plan_dialect(&model.id),
         );
         let standard = body.clone();
-        apply_plan_fast(&mut body, fast, &auth, Some(&info));
+        apply_plan_fast(&mut body, fast, &auth, Some(&info), super::super::SLUG);
         assert_eq!(
             body["service_tier"].as_str(),
             expected.then_some(FAST_SERVICE_TIER)

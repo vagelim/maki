@@ -12,7 +12,9 @@ use crate::AgentError;
 use crate::model::ModelFamily;
 use crate::provider::Provider;
 use crate::providers::{ResolvedAuth, Timeouts};
-use crate::spec::{AuthDoc, Build, CatalogDoc, GeneratedDocs, LoginConfig, Native, ProviderSpec};
+use crate::spec::{
+    AuthDoc, Build, CatalogDoc, GeneratedDocs, LoginConfig, Native, Profiles, ProviderSpec,
+};
 
 pub(crate) const SLUG: &str = "openai";
 const DISPLAY_NAME: &str = "OpenAI";
@@ -44,6 +46,11 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     build: Build::Native(Native {
         new: create,
         with_auth: create_with_auth,
+        profiles: Some(Profiles {
+            new: create_profile,
+            login: auth::login_for,
+            logout: auth::logout_for,
+        }),
     }),
     aperture: None,
     login: Some(LoginConfig {
@@ -62,6 +69,10 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
         trailing_notes: &[OAUTH_NOTE],
     },
 };
+
+fn create_profile(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
+    Ok(Box::new(OpenAi::new_for(slug, timeouts)?))
+}
 
 fn create(timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
     Ok(Box::new(OpenAi::new(timeouts)?))
