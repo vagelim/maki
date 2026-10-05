@@ -63,6 +63,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     build: Build::Native(Native {
         new: create,
         with_auth: create_with_auth,
+        profiles: None,
     }),
     aperture: None,
     login: Some(LoginConfig {

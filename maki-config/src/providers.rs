@@ -277,6 +277,10 @@ pub struct ProviderDef {
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// Built-in slug this entry runs as, under its own slug and credentials
+    /// (e.g. a second ChatGPT account as `[openai-work] profile_of = "openai"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_of: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -534,6 +538,9 @@ pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str
     let mut ignored = Vec::new();
     if def.protocol.is_some() {
         ignored.push("protocol");
+    }
+    if def.profile_of.is_some() {
+        ignored.push("profile_of");
     }
     if def.api_key_env.is_some() {
         ignored.push("api_key_env");

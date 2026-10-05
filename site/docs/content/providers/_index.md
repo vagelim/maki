@@ -416,6 +416,7 @@ supports_vision = false
 | `display_name` | string | Shown in pickers and auth status |
 | `protocol` | string | `openai`, `openai-responses`, `anthropic`, or `google`. Required for custom slugs |
 | `base_url` | string | Origin of the API. Maki appends the protocol paths |
+| `profile_of` | string | Built-in this entry runs as, under its own slug and credentials (see Profiles below) |
 | `plan` | string | Built-in plan key (see Plans below). Sets base URL and default model |
 | `api_key_env` | string | Env var that holds the key. Defaults to `<SLUG>_API_KEY` |
 | `api_key` | string | Inline key (prefer the env var or `maki auth login`) |
@@ -465,6 +466,18 @@ max = { reasoning_effort = "xhigh" }
 A mode you left out sends nothing. To get Ollama's own effort words (`low`, `medium`, `high`, and `none` when thinking is off) instead of writing every fragment yourself, use the built-in `ollama` slug: set `[ollama].base_url` (or `OLLAMA_HOST`) and give `[[ollama.models]]` the thinking keys. Only `supports_thinking`, `requires_thinking` and `thinking_fields` overlay onto a built-in slug. The rest of the entry stays ignored, and startup names the keys it dropped.
 
 You can also create a custom provider interactively with `maki auth login` and choosing the custom option. That writes a starter entry to this file.
+
+### Profiles
+
+A profile runs a built-in under a second slug with its own OAuth tokens, for example a work and a personal ChatGPT account side by side:
+
+```toml
+[openai-work]
+profile_of = "openai"
+display_name = "OpenAI Work"
+```
+
+Log in with `maki auth login openai-work` and pick models as `openai-work/<model>`. The profile lists the base's models, discovers its own, and starts on the base's default model unless `default_model` says otherwise. It never reads the base's tokens or API key, and `maki auth logout openai-work` only removes its own tokens. Only `openai` supports profiles today.
 
 ### Aperture overrides
 

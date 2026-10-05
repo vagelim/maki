@@ -200,7 +200,12 @@ impl LoginPicker {
             .collect();
 
         for (slug, def) in &config.providers {
-            if slug == "opencode" || providers::builtin_provider(slug).is_some() {
+            // A `profile_of` entry logs in through its base's OAuth flow, which
+            // only `maki auth login` runs; an API key typed here would go unused.
+            if slug == "opencode"
+                || providers::builtin_provider(slug).is_some()
+                || def.profile_of.is_some()
+            {
                 continue;
             }
             let has_key = load_provider_credentials(&storage, slug).is_some();

@@ -276,38 +276,54 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
 
 pub(crate) const CODING_PLAN_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
-pub(crate) fn build_oauth_resolved(tokens: &OAuthTokens) -> Result<ResolvedAuth, AgentError> {
-    ResolvedAuth::bearer(PROVIDER, &tokens.access)
+pub(crate) fn build_oauth_resolved_for(
+    provider: &str,
+    tokens: &OAuthTokens,
+) -> Result<ResolvedAuth, AgentError> {
+    ResolvedAuth::bearer(provider, &tokens.access)
 }
 
-pub(crate) fn build_coding_plan_resolved(tokens: &OAuthTokens) -> Result<ResolvedAuth, AgentError> {
+pub(crate) fn build_coding_plan_resolved_for(
+    provider: &str,
+    tokens: &OAuthTokens,
+) -> Result<ResolvedAuth, AgentError> {
     let mut headers = vec![("authorization".into(), format!("Bearer {}", tokens.access))];
     if let Some(account_id) = &tokens.account_id {
         headers.push(("chatgpt-account-id".into(), account_id.clone()));
     }
-    Ok(ResolvedAuth::new(PROVIDER, headers)?.with_base_url(Some(CODING_PLAN_BASE_URL.into())))
+    Ok(ResolvedAuth::new(provider, headers)?.with_base_url(Some(CODING_PLAN_BASE_URL.into())))
 }
 
-pub(crate) fn is_oauth(dir: &StateDir) -> bool {
-    load_tokens(dir, PROVIDER).is_some()
+pub(crate) fn is_oauth_for(dir: &StateDir, provider: &str) -> bool {
+    load_tokens(dir, provider).is_some()
 }
 
 pub fn resolve(dir: &StateDir) -> Result<ResolvedAuth, AgentError> {
-    if let Some(tokens) = load_tokens(dir, PROVIDER) {
+    resolve_for(dir, PROVIDER)
+}
+
+pub fn resolve_for(dir: &StateDir, provider: &str) -> Result<ResolvedAuth, AgentError> {
+    if let Some(tokens) = load_tokens(dir, provider) {
         if !tokens.is_expired() {
             debug!("using OpenAI OAuth authentication");
-            return build_oauth_resolved(&tokens);
+            return build_oauth_resolved_for(provider, &tokens);
         }
-        match refreshed_tokens(dir, PROVIDER, None, refresh_tokens) {
+        match refreshed_tokens(dir, provider, None, refresh_tokens) {
             Ok(fresh) => {
                 debug!("using OpenAI OAuth authentication (refreshed)");
-                return build_oauth_resolved(&fresh);
+                return build_oauth_resolved_for(provider, &fresh);
             }
             Err(e) => {
                 warn!(error = %e, "OpenAI OAuth refresh failed, clearing stale tokens");
-                delete_tokens(dir, PROVIDER).ok();
+                delete_tokens(dir, provider).ok();
             }
         }
+    }
+
+    if provider != PROVIDER {
+        return Err(AgentError::Config {
+            message: format!("not authenticated, run `maki auth login {provider}`"),
+        });
     }
 
     if let Ok(key) = env::var("OPENAI_API_KEY") {
@@ -326,12 +342,16 @@ pub fn resolve(dir: &StateDir) -> Result<ResolvedAuth, AgentError> {
 }
 
 pub fn login(dir: &StateDir) -> Result<(), AgentError> {
+    login_for(dir, PROVIDER)
+}
+
+pub fn login_for(dir: &StateDir, provider: &str) -> Result<(), AgentError> {
     let token_response = match oauth_loopback::select_login_method(DISPLAY_NAME)? {
         LoginMethod::Browser => browser_login()?,
         LoginMethod::Device => device_login()?,
     };
     let tokens = into_oauth_tokens(token_response);
-    save_tokens(dir, PROVIDER, &tokens)?;
+    save_tokens(dir, provider, &tokens)?;
     println!("Authenticated successfully.");
     Ok(())
 }
@@ -392,7 +412,11 @@ fn browser_login() -> Result<TokenResponse, AgentError> {
 }
 
 pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
-    if delete_tokens(dir, PROVIDER)? {
+    logout_for(dir, PROVIDER)
+}
+
+pub fn logout_for(dir: &StateDir, provider: &str) -> Result<(), AgentError> {
+    if delete_tokens(dir, provider)? {
         println!("Logged out of OpenAI.");
     } else {
         println!("Not currently logged in to OpenAI.");
@@ -403,6 +427,38 @@ pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_case::test_case;
+
+    #[test_case("openai-work" ; "work")]
+    #[test_case("openai-personal" ; "personal")]
+    fn profiles_have_isolated_tokens_and_no_key_fallback(provider: &str) {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        let tokens = OAuthTokens {
+            access: "alias-access".into(),
+            refresh: "alias-refresh".into(),
+            expires: u64::MAX,
+            account_id: Some("alias-account".into()),
+        };
+        assert!(resolve_for(&dir, provider).is_err());
+        save_tokens(&dir, provider, &tokens).expect("save alias tokens");
+        assert!(is_oauth_for(&dir, provider));
+        assert!(!is_oauth_for(&dir, PROVIDER));
+        assert_eq!(
+            resolve_for(&dir, provider).unwrap().access_token(),
+            Some("alias-access")
+        );
+        assert!(!is_oauth_for(&dir, PROVIDER));
+        assert_eq!(
+            build_coding_plan_resolved_for(provider, &tokens)
+                .unwrap()
+                .base_url
+                .as_deref(),
+            Some(CODING_PLAN_BASE_URL),
+        );
+        delete_tokens(&dir, provider).expect("delete alias tokens");
+        assert!(!is_oauth_for(&dir, provider));
+    }
 
     #[test]
     fn extract_account_id_from_jwt() {

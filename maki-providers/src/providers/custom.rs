@@ -15,7 +15,7 @@ use crate::AgentError;
 use crate::model::{FastPricing, Model, ModelEntry, ModelInfo, ModelPricing, ModelTier};
 use crate::provider::Provider;
 use crate::providers::Timeouts;
-use crate::spec::{ProviderRegistry, ProviderSpec};
+use crate::spec::{Profiles, ProviderRegistry, ProviderSpec};
 
 /// What an `openai` model without `thinking_fields` spells, which is what the
 /// chat path sent before the fields existed. GLM and Kimi style gateways reason
@@ -38,7 +38,47 @@ fn is_builtin_slug(slug: &str) -> bool {
 
 pub fn base_spec(slug: &str) -> Option<&'static ProviderSpec> {
     let config = ProvidersConfig::load();
-    protocol_spec(config.get(slug)?.protocol?)
+    entry_base(config.get(slug)?)
+}
+
+/// A `profile_of` entry answers with the built-in it runs as; anything else
+/// with its protocol's spec.
+fn entry_base(def: &ProviderDef) -> Option<&'static ProviderSpec> {
+    match def.profile_of.as_deref() {
+        Some(base) => ProviderRegistry::get(base),
+        None => protocol_spec(def.protocol?),
+    }
+}
+
+/// The hooks a `profile_of` entry runs through, `None` for every other slug.
+pub fn profile(slug: &str) -> Result<Option<Profiles>, AgentError> {
+    if is_builtin_slug(slug) {
+        return Ok(None);
+    }
+    match ProvidersConfig::load().get(slug) {
+        Some(def) => profile_hooks(slug, def),
+        None => Ok(None),
+    }
+}
+
+fn profile_hooks(slug: &str, def: &ProviderDef) -> Result<Option<Profiles>, AgentError> {
+    let Some(base_slug) = def.profile_of.as_deref() else {
+        return Ok(None);
+    };
+    let base = ProviderRegistry::get(base_slug).ok_or_else(|| AgentError::Config {
+        message: format!("'{slug}' sets profile_of to unknown provider '{base_slug}'"),
+    })?;
+    base.profiles().map(Some).ok_or_else(|| AgentError::Config {
+        message: format!("'{base_slug}' does not support profiles (set by '{slug}')"),
+    })
+}
+
+/// `default_model` if the entry sets one, else the base's default model
+/// under the profile slug.
+fn profile_default_model(slug: &str, def: &ProviderDef) -> Option<String> {
+    let base = ProviderRegistry::get(def.profile_of.as_deref()?)?;
+    let (_, model_id) = base.login.as_ref()?.default_model.split_once('/')?;
+    Some(format!("{slug}/{model_id}"))
 }
 
 /// The credentials and the env var they came out of, which the codec carries
@@ -61,12 +101,14 @@ fn resolve_custom_auth(slug: &str) -> Result<(ResolvedAuth, String), AgentError>
 
 pub fn create(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
     let config = ProvidersConfig::load();
-    let protocol = config
-        .get(slug)
-        .and_then(|def| def.protocol)
-        .ok_or_else(|| AgentError::Config {
-            message: format!("unknown custom provider '{slug}'"),
-        })?;
+    let unknown = || AgentError::Config {
+        message: format!("unknown custom provider '{slug}'"),
+    };
+    let def = config.get(slug).ok_or_else(unknown)?;
+    if let Some(profiles) = profile_hooks(slug, def)? {
+        return (profiles.new)(slug, timeouts);
+    }
+    let protocol = def.protocol.ok_or_else(unknown)?;
     let (resolved, api_key_env) = resolve_custom_auth(slug)?;
     let auth = Arc::new(Mutex::new(resolved));
 
@@ -87,6 +129,9 @@ pub fn lookup_model(slug: &str, model_id: &str) -> Option<Model> {
     }
     let config = ProvidersConfig::load();
     let def = config.get(slug)?;
+    if def.profile_of.is_some() {
+        return Some(Model::from_base(entry_base(def)?, slug, model_id));
+    }
     let base = protocol_spec(def.protocol?)?;
     Some(model_from_def(def, base, slug, model_id))
 }
@@ -218,6 +263,14 @@ fn declared_specs_from(config: &ProvidersConfig) -> Vec<String> {
         if is_builtin_slug(slug) {
             continue;
         }
+        if def.profile_of.is_some() {
+            let prefixes = entry_base(def)
+                .into_iter()
+                .flat_map(|base| base.models())
+                .flat_map(|entry| &entry.prefixes);
+            specs.extend(prefixes.map(|prefix| format!("{slug}/{prefix}")));
+            continue;
+        }
         if resolve_protocol(slug, Some(def)).is_none() {
             continue;
         }
@@ -240,7 +293,9 @@ fn startup_specs_from(config: &ProvidersConfig, tiers: &[ModelTier]) -> Vec<Stri
     let mut entries: Vec<_> = config
         .providers
         .iter()
-        .filter(|(slug, def)| !is_builtin_slug(slug) && def.protocol.is_some())
+        .filter(|(slug, def)| {
+            !is_builtin_slug(slug) && (def.protocol.is_some() || def.profile_of.is_some())
+        })
         .collect();
     entries.sort_unstable_by_key(|(slug, _)| *slug);
     entries
@@ -252,7 +307,11 @@ fn startup_specs_from(config: &ProvidersConfig, tiers: &[ModelTier]) -> Vec<Stri
                     .find(|m| m.tier == tier)
                     .map(|m| format!("{slug}/{}", m.id))
             });
-            def.default_model.clone().into_iter().chain(declared)
+            def.default_model
+                .clone()
+                .or_else(|| profile_default_model(slug, def))
+                .into_iter()
+                .chain(declared)
         })
         .collect()
 }
@@ -276,10 +335,7 @@ pub fn resolve_tier(slug: &str, tier: ModelTier) -> TierLookup {
     let Some(def) = config.get(slug) else {
         return TierLookup::Unknown;
     };
-    let Some(protocol) = def.protocol else {
-        return TierLookup::Unknown;
-    };
-    let Some(base) = protocol_spec(protocol) else {
+    let Some(base) = entry_base(def) else {
         return TierLookup::Unknown;
     };
     match def.models.iter().find(|m| m.tier == tier) {
@@ -299,10 +355,11 @@ pub fn discover_models(timeouts: Timeouts) -> Vec<String> {
             continue;
         }
         let def = config.get(slug).unwrap();
-        if !def.discover_models {
+        let is_profile = def.profile_of.is_some();
+        if !def.discover_models && !is_profile {
             continue;
         }
-        if resolve_protocol(slug, Some(def)).is_none() {
+        if !is_profile && resolve_protocol(slug, Some(def)).is_none() {
             continue;
         }
         match create(slug, timeouts) {
@@ -368,6 +425,79 @@ mod tests {
             r#"{{"protocol":"openai","models":[{{"id":"{model_id}"}}]}}"#
         ))
         .unwrap()
+    }
+
+    const PROFILE_SLUG: &str = "openai-work";
+
+    fn profile_def(base: &str) -> ProviderDef {
+        ProviderDef {
+            profile_of: Some(base.to_string()),
+            ..ProviderDef::default()
+        }
+    }
+
+    #[test]
+    fn profile_lists_base_models_under_its_own_slug() {
+        let mut config = ProvidersConfig::default();
+        config.upsert(
+            PROFILE_SLUG.to_string(),
+            profile_def(super::super::openai::SLUG),
+        );
+
+        let specs = declared_specs_from(&config);
+        let expected: Vec<String> = openai_spec()
+            .models()
+            .iter()
+            .flat_map(|entry| &entry.prefixes)
+            .map(|prefix| format!("{PROFILE_SLUG}/{prefix}"))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(specs, expected);
+    }
+
+    #[test]
+    fn profile_starts_on_base_default_model_under_its_slug() {
+        let mut config = ProvidersConfig::default();
+        config.upsert(
+            PROFILE_SLUG.to_string(),
+            profile_def(super::super::openai::SLUG),
+        );
+
+        let (_, model_id) = openai_spec()
+            .login
+            .as_ref()
+            .unwrap()
+            .default_model
+            .split_once('/')
+            .unwrap();
+        assert_eq!(
+            startup_specs_from(&config, &STARTUP_TIERS),
+            [format!("{PROFILE_SLUG}/{model_id}")]
+        );
+    }
+
+    #[test_case(crate::providers::openai::SLUG, true ; "supported_base")]
+    #[test_case(crate::providers::anthropic::SLUG, false ; "unsupported_base")]
+    #[test_case("no-such-provider", false ; "unknown_base")]
+    fn profile_hooks_only_for_bases_that_support_profiles(base: &str, supported: bool) {
+        let result = profile_hooks(PROFILE_SLUG, &profile_def(base));
+        assert_eq!(result.is_ok_and(|hooks| hooks.is_some()), supported);
+    }
+
+    #[test]
+    fn entry_without_profile_of_has_no_profile_hooks() {
+        assert!(matches!(
+            profile_hooks(PROFILE_SLUG, &openai_def("m")),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn profile_resolves_to_base_spec() {
+        assert_eq!(
+            entry_base(&profile_def(super::super::openai::SLUG)).map(|spec| spec.slug),
+            Some(super::super::openai::SLUG)
+        );
     }
 
     // `opencode` is a builtin whose slug is absent from the `builtin_provider`

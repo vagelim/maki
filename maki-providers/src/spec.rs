@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use maki_config::providers::{BuiltInProvider, Protocol, ProviderPlan};
+use maki_storage::StateDir;
 
 use crate::AgentError;
 use crate::manifest;
@@ -84,6 +85,11 @@ pub type NewFn = fn(Timeouts) -> Result<Box<dyn Provider>, AgentError>;
 /// room to name.
 pub type WithAuthFn = fn(Arc<Mutex<ResolvedAuth>>, Timeouts, Option<String>) -> Box<dyn Provider>;
 
+/// The second argument is the profile slug the provider runs under.
+pub type NewProfileFn = fn(&str, Timeouts) -> Result<Box<dyn Provider>, AgentError>;
+
+pub type ProfileAuthFn = fn(&StateDir, &str) -> Result<(), AgentError>;
+
 /// How maki builds the provider this row describes.
 #[derive(Debug, Clone, Copy)]
 pub enum Build {
@@ -103,6 +109,16 @@ pub struct Native {
     /// Build against auth someone else resolved. Used by plugin providers
     /// that extend a base slug and by Aperture's gateway routing.
     pub with_auth: WithAuthFn,
+    /// `Some` iff a `providers.toml` entry may run this provider under its own
+    /// slug (`profile_of = "<slug>"`), with credentials stored under that slug.
+    pub profiles: Option<Profiles>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Profiles {
+    pub new: NewProfileFn,
+    pub login: ProfileAuthFn,
+    pub logout: ProfileAuthFn,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +190,13 @@ impl ProviderSpec {
     /// declaration or a models.dev catalog entry.
     pub const fn is_native(&self) -> bool {
         self.native().is_some()
+    }
+
+    pub const fn profiles(&self) -> Option<Profiles> {
+        match self.native() {
+            Some(native) => native.profiles,
+            None => None,
+        }
     }
 
     /// The `maki-config` view of this provider, derived. Const-panics for a

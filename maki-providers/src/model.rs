@@ -551,13 +551,18 @@ impl Model {
     /// Family and tier are about which dialect a model speaks and what role it
     /// plays, which a relative answers just as well, so they read the curated
     /// row whether or not it was an exact match.
-    fn from_base(base: &ProviderSpec, slug: &str, model_id: &str) -> Self {
+    pub(crate) fn from_base(base: &ProviderSpec, slug: &str, model_id: &str) -> Self {
         let sources = ModelSources::resolve(base, model_id);
         let entry = sources.entry;
         let spec = format!("{slug}/{model_id}");
-        // Discovery keys `known_models` by the builtin slug, so a dynamic or
-        // custom slug reads positional tiers and metadata through its base.
-        let discovered = model_registry::discovered(base.slug, model_id);
+        // A slug discovery ran under (a `profile_of` account) reads its own
+        // results; anything else reads its base's.
+        let discovery_slug = if model_registry::discovery_complete(slug) {
+            slug
+        } else {
+            base.slug
+        };
+        let discovered = model_registry::discovered(discovery_slug, model_id);
         let discovered = discovered.as_ref();
         let tier = model_registry::tier_for(&spec, base.slug, entry.map(|e| e.tier));
         let family = entry.and_then(|entry| entry.family).unwrap_or(base.family);
