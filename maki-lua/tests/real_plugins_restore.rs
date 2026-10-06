@@ -419,6 +419,76 @@ fn todo_load_restore_leaves_the_panel_closed() {
     assert!(!opened, "a load restore must not refill the panel");
 }
 
+#[test]
+fn todo_editor_updates_shared_list_and_rejects_stale_changes() {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    host.load_source(
+        "todo_editor_test",
+        r#"
+local function event(name, data)
+  maki.api.exec_autocmds(name, { data = data })
+  return data
+end
+local sid, task = "01965087-4c71-7f00-8000-000000000000", "main"
+local first = event("TodoRead", { session_id = sid, task_id = task })
+assert(first.revision == 0 and #first.items == 0)
+local update = event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = first.revision,
+  items = { { content = "user edit", status = "in_progress" } },
+})
+assert(not update.error and update.revision == 1)
+local second = event("TodoRead", { session_id = sid, task_id = task })
+assert(second.items[1].content == "user edit")
+second.items[1].content = "mutated copy"
+assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "user edit")
+local stale = event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = 0,
+  items = { { content = "stale", status = "pending" } },
+})
+assert(stale.error and event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "user edit")
+local invalid = event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = 1,
+  items = { { content = "bad", status = "invalid" } },
+})
+assert(invalid.error)
+"#,
+    )
+    .unwrap();
+    host.load_source(
+        "todo_after_agent_update",
+        r#"
+local sid, task = "01965087-4c71-7f00-8000-000000000000", "main"
+local function event(name, data)
+  maki.api.exec_autocmds(name, { data = data })
+  return data
+end
+local current = event("TodoRead", { session_id = sid, task_id = task })
+assert(current.items[1].content == "user edit")
+event("TurnEnd", { session_id = sid })
+assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "user edit",
+  "turn end must not hide the shared list after a user edit")
+local agent = event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = current.revision,
+  items = { { content = "agent edit", status = "completed" } },
+})
+assert(not agent.error)
+event("TurnEnd", { session_id = sid })
+assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "agent edit",
+  "turn end must preserve the main todo list")
+event("TodoUpdate", {
+  session_id = sid, task_id = "subagent", revision = 0,
+  items = { { content = "subagent edit", status = "pending" } },
+})
+event("TurnEnd", { session_id = sid })
+assert(#event("TodoRead", { session_id = sid, task_id = "subagent" }).items == 0)
+event("SessionEnd", { session_id = sid })
+assert(#event("TodoRead", { session_id = sid, task_id = task }).items == 0)
+"#,
+    )
+    .unwrap();
+}
+
 const WHICH_TASK_SRC: &str = r#"
 maki.api.register_tool({
     name = "which_task",
