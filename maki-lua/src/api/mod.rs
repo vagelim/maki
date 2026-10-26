@@ -42,12 +42,14 @@ use crate::plugin_permissions::{
 use maki_providers::plugin::DeclAuthority;
 
 /// Who a `maki` global belongs to: the name everything it registers is filed
-/// under, and whether that code shipped inside the binary. One value, so a
-/// call site cannot hand over the name and forget the authority behind it.
+/// under, whether that code shipped inside the binary, and the slugs the trust
+/// layer granted this load to register. One value, so a call site cannot hand
+/// over the name and forget the authority behind it.
 #[derive(Clone)]
 pub(crate) struct Owner {
     pub name: Arc<str>,
     pub authority: DeclAuthority,
+    pub granted_providers: Arc<[String]>,
 }
 
 pub(crate) fn create_maki_global(
@@ -59,10 +61,7 @@ pub(crate) fn create_maki_global(
     permissions: &PluginPermissions,
     opts: PluginOpts,
 ) -> LuaResult<Table> {
-    let Owner {
-        name: plugin,
-        authority,
-    } = owner;
+    let plugin = Arc::clone(&owner.name);
     let maki = lua.create_table()?;
     let reach = PluginReach::new(permissions.clone());
 
@@ -75,7 +74,12 @@ pub(crate) fn create_maki_global(
         opts,
         ui_action_tx.clone(),
     )?;
-    autocmd::add_autocmd_methods(&api, lua, Arc::clone(&plugin))?;
+    autocmd::add_autocmd_methods(
+        &api,
+        lua,
+        Arc::clone(&plugin),
+        permissions.is_allowed(Permission::SessionRead),
+    )?;
     slot::add_slot_methods(&api, lua, Arc::clone(&plugin), permissions.clone())?;
     maki.set("api", api)?;
     maki.set("env", env::create_env_table(lua, permissions)?)?;
@@ -99,16 +103,13 @@ pub(crate) fn create_maki_global(
         "net",
         net::create_net_table(lua, permissions, egress.clone(), Arc::clone(&plugin))?,
     )?;
-    maki.set("plan", plan::create_plan_table(lua, ui_action_tx.clone())?)?;
+    maki.set(
+        "plan",
+        plan::create_plan_table(lua, ui_action_tx.clone(), permissions)?,
+    )?;
     maki.set(
         "provider",
-        provider::create_provider_namespace(
-            lua,
-            permissions,
-            Arc::clone(&plugin),
-            egress,
-            authority,
-        )?,
+        provider::create_provider_namespace(lua, permissions, owner, egress)?,
     )?;
     maki.set("text", text::create_text_table(lua)?)?;
     maki.set(
@@ -122,12 +123,15 @@ pub(crate) fn create_maki_global(
     )?;
     maki.set(
         "model",
-        model::create_model_table(lua, ui_action_tx.clone())?,
+        model::create_model_table(lua, ui_action_tx.clone(), permissions)?,
     )?;
-    maki.set("task", task::create_task_table(lua, ui_action_tx.clone())?)?;
+    maki.set(
+        "task",
+        task::create_task_table(lua, ui_action_tx.clone(), permissions)?,
+    )?;
     maki.set(
         "ui",
-        ui::create_ui_table(lua, ui_action_tx.clone(), Arc::clone(&plugin))?,
+        ui::create_ui_table(lua, ui_action_tx.clone(), Arc::clone(&plugin), permissions)?,
     )?;
     maki.set(
         "fn",
@@ -141,6 +145,7 @@ pub(crate) fn create_maki_global(
     )?;
     split::split__register(&maki, lua)?;
     top::add_top_methods(&maki, lua, Arc::clone(&plugin))?;
+    maki.set("NIL", Value::NULL)?;
     maki.set(
         "async",
         r#async::create_async_table(lua, Arc::clone(&plugin))?,

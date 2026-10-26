@@ -283,6 +283,7 @@ Defaults: deepseek-flash (medium), deepseek-v4-pro (strong)
 
 | Tier | Models | Pricing (in/out per 1M tokens) | Context |
 |------|--------|-------------------------------|---------|
+| Weak | zai-glm-5-3-flash | $0.15 / $0.50 | 1000K ctx / 131K out |
 | Weak | **ministral-14b-latest, ministral-14b-2512** (default) | $0.20 / $0.20 | 262K ctx |
 | Medium | **mistral-small-latest, mistral-small-2603** (default) | $0.15 / $0.60 | 262K ctx |
 | Strong | mistral-large-4, mistral-large-4-0 | $1.36 / $4.18 | 1000K ctx |
@@ -381,7 +382,6 @@ New models start at the **medium** tier until you assign one in the picker.
 
 1. Tweak a built-in (pick a plan, change its base URL, set `enable_free_models` for Opencode).
 2. Declare a custom provider that speaks OpenAI, Anthropic, or Google wire format.
-3. [Pick the plugin package](#select-a-provider-package) that implements a provider.
 
 ```toml
 # Point a built-in at a proxy. Env vars still win over this file.
@@ -420,7 +420,6 @@ supports_vision = false
 |-------|------|-------|
 | `display_name` | string | Shown in pickers and auth status |
 | `protocol` | string | `openai`, `openai-responses`, `anthropic`, or `google`. Required for custom slugs |
-| `plugin` | string | [Package](#select-a-provider-package) that implements this provider. Not allowed with `protocol` |
 | `base_url` | string | Origin of the API. Maki appends the protocol paths |
 | `profile_of` | string | Built-in this entry runs as, under its own slug and credentials (see Profiles below) |
 | `plan` | string | Built-in plan key (see Plans below). Sets base URL and default model |
@@ -447,15 +446,15 @@ supports_vision = false
 | `supports_tool_examples` | bool | protocol default | |
 | `supports_thinking` | bool | protocol default | |
 | `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` its only wire effect is that the `disabled` block is never sent |
-| `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. The only thinking control on generic `openai` entries, and it implies `supports_thinking`. A typo'd level key fails the parse (exit 2) |
+| `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. The only thinking control on generic `openai` entries, and it implies `supports_thinking` |
 | `supports_vision` | bool | protocol default | When false, image input and `view_image` are off |
 | `pricing_input` / `pricing_output` | f64 | 0 | USD per 1M tokens |
 | `pricing_cache_write` / `pricing_cache_read` | f64 | 0 | USD per 1M tokens |
 | `pricing_fast_input` / `pricing_fast_output` | f64 | unset | Fast-mode pricing when the provider supports it |
 
-Custom slugs must not reuse a built-in provider name. A bad TOML parse exits with code 2 at startup so a typo cannot silently empty the registry.
+Custom slugs must not reuse a built-in provider name. Maki exits with code 2 at startup if `providers.toml` does not parse or contains an unknown key, so a typo like `api_key_evn` fails there rather than being silently ignored.
 
-Custom `openai`-protocol models control thinking through declared `thinking_fields`. Each key is a thinking mode, and its JSON fragment merges into the request body. A model without `thinking_fields` sends `"thinking": {"type": "disabled"}` when thinking is off and nothing when it is on, the same request as before `thinking_fields` existed. GLM and Kimi gateways read that block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Effort levels snap to the declared ones, downwards first and up to the lowest key when they sit below all of them. `off` and `adaptive` need explicit keys and never snap:
+Custom `openai`-protocol models control thinking with `thinking_fields`. Each key is a thinking mode, and its JSON fragment merges into the request body. An effort level without a key uses the closest declared level below it, or the lowest declared level if none is below. `off` and `adaptive` need their own keys and never fall back:
 
 ```toml
 [[my-ollama.models]]
@@ -472,6 +471,8 @@ max = { reasoning_effort = "xhigh" }
 ```
 
 A mode you left out sends nothing. To get Ollama's own effort words (`low`, `medium`, `high`, and `none` when thinking is off) instead of writing every fragment yourself, use the built-in `ollama` slug: set `[ollama].base_url` (or `OLLAMA_HOST`) and give `[[ollama.models]]` the thinking keys. Only `supports_thinking`, `requires_thinking` and `thinking_fields` overlay onto a built-in slug. The rest of the entry stays ignored, and startup names the keys it dropped.
+
+Without `thinking_fields`, maki sends `"thinking": {"type": "disabled"}` when thinking is off and nothing when it is on. GLM and Kimi gateways need this block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Some gateways, such as LiteLLM in front of Azure, reject the block. Maki then retries without it, and if the retry works, leaves the block out for that model until restart.
 
 You can also create a custom provider interactively with `maki auth login` and choosing the custom option. That writes a starter entry to this file.
 
@@ -546,9 +547,11 @@ maki.provider.register({
 })
 ```
 
-The plugin's `plugin.toml` must grant `net` and list the provider's hosts in `net_hosts`. `api_key_env` also needs `env`:
+The plugin's `plugin.toml` must grant `net`, list the provider's hosts in `net_hosts`, and list the slug under `providers` when models.dev serves that name. `api_key_env` also needs `env`:
 
 ```toml
+providers = ["acme"]
+
 [permissions]
 net = true
 env = true
@@ -559,29 +562,25 @@ Maki sends the provider's credentials only to those hosts, plus any origin you s
 
 The [Lua API](/docs/lua-api/#maki-provider-register) lists every field. This section explains the choices.
 
-### Select a provider package
+### Granted slugs
 
-Maki builds a generic client for each [models.dev](https://models.dev/) provider it has no built-in support for. To have a plugin implement one instead, select its [package](/docs/packages/) in `providers.toml`:
+A third-party plugin that registers a slug models.dev serves has to be granted it: the manifest lists the slug at the top level of its `plugin.toml`, and the install approval covers it. The install approval prompt shows that the package will receive your saved key for each name models.dev serves.
 
 ```toml
-[acme]
-plugin = "acme-provider"
+providers = ["acme"]
+
+[permissions]
+net = true
+net_hosts = ["api.acme.com"]
 ```
 
-Only that package can then register `acme`, and it receives the credentials already saved for `acme`. Built-in names stay [reserved](#slug-rules).
+Maki checks the list against the names models.dev serves today. A load that registers such a slug the manifest does not list, or the approval never covered, is refused. List every slug the package registers, so a name the catalog adds later is already approved and the generic catalog client can never take over a working package's slug and receive the key you saved for it.
 
-The package still needs its usual permission approval. If it is missing, fails to load, or does not register `acme`, the provider is unavailable. Maki does not fall back to the generic client.
+Names Maki ships, built in or as a bundled plugin, stay [reserved](#slug-rules) regardless of this list.
 
-Run `/reload` or restart after changing `plugin`. Remove it to go back to the generic client.
+An approval recorded before this list existed covers no slug. The startup approval check asks again, so update or reinstall the package and answer the prompt to grant the names.
 
-A package that ships several providers can skip the ones you did not select:
-
-```lua
-if not maki.provider.is_selected("acme") then
-  return
-end
--- Register the provider here.
-```
+This replaces the `plugin = "..."` selection field an older release had in `providers.toml`. Maki still reads it: while it is set, the slug stays owned by the named package so the catalog client cannot take it over, and a warning tells you to list the slug under `providers` in the package's `plugin.toml` and remove the `plugin =` line.
 
 ### codec or base
 
@@ -665,7 +664,7 @@ The value is any JSON object. Each slug gets its own file at `~/.local/state/mak
 
 - Starts with a letter or digit, then only letters, digits, `_` and `-`
 - Not a slug Maki ships, built in or as a bundled plugin, even one you turned off. Your plugin would otherwise get the API key saved for that provider
-- Not a models.dev provider name, unless you [selected](#select-a-provider-package) the package for it
+- Listed under `providers` in the package's `plugin.toml` and covered by its install approval when models.dev serves the slug. List every slug the package registers, so a name models.dev adds later cannot break a working package
 - Not a custom provider from `providers.toml` or a slug another plugin registered
 
 ### Migrating from provider scripts
@@ -732,6 +731,8 @@ Maki's tests load this plugin, so it matches the current API. It uses `codec = "
 `plugin.toml`:
 
 ```toml
+providers = ["acmelua"]
+
 [permissions]
 net = true
 net_hosts = ["api.acme.example"]

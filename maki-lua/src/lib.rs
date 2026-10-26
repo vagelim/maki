@@ -38,8 +38,8 @@ pub use maki_agent::SessionEndReason;
 pub use pack::{
     DeleteTarget, DiscoveredPackage, Discovery, InstallReport, Interaction, MANAGED_GROUP, Origin,
     PackCommand, PackContext, PackPlan, PackPreparation, PackReport, PlannedOp, UpdateOptions,
-    UpdateTarget, apply_pack_plan, discover, discover_installed, install_declared, installed_names,
-    lockfile_path, prepare_pack_command, sanitize_message, site_dir,
+    UpdateTarget, apply_pack_plan, approvals_path, discover, discover_installed, install_declared,
+    installed_names, lockfile_path, prepare_pack_command, sanitize_message, site_dir,
 };
 pub use plugin_permissions::{Missing, Permission, PluginPermissions, PluginReach, Requested};
 pub use runtime::{
@@ -53,12 +53,14 @@ pub mod test_support {
 
     use crate::KeymapReader;
     use crate::SessionEndReason;
+    pub use crate::api::autocmd::content_omitted_message;
     use crate::api::keymap::KeymapWriter;
     use crate::api::util::command::{
         HintEntries, HintReader, HintWriter, LuaCommandInfo, LuaCommandReader, LuaCommandWriter,
     };
     pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
     use crate::key::Key;
+    pub use crate::runtime::layer_skipped_message;
     use maki_storage::id::MakiId;
 
     const TEST_PLUGIN: &str = "test-plugin";

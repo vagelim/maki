@@ -14,6 +14,7 @@ use super::anthropic::shared;
 use super::openai::responses;
 use super::openai_compat;
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPricing, ModelTier, lookup_entry};
+use crate::model_registry;
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::{ResolvedAuth, Timeouts};
 use crate::spec::{AuthDoc, Build, CatalogDoc, GeneratedDocs, LoginConfig, Native, ProviderSpec};
@@ -46,6 +47,8 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     family: ModelFamily::Generic,
     supports_thinking: false,
     supports_deferred_tools: false,
+    adaptive_effort,
+    thinking_fields_fallback: |_| None,
     accepts_arbitrary_models: true,
     fallback_max_output: Some(100_000),
     fallback_context_window: 200_000,
@@ -284,17 +287,15 @@ impl Copilot {
     ) -> Result<StreamResponse, AgentError> {
         let auth = self.auth().await?;
         let mut body = responses::build_body(model, messages, system, tools);
-        let reasoning_info = crate::model_registry::provider_info::<CopilotModelInfo>(
-            "copilot", &model.id,
-        )
-        .or_else(|| {
-            self.models
-                .lock()
-                .unwrap()
-                .get(&model.id)
-                .map(CopilotModel::reasoning_info)
-                .map(Arc::new)
-        });
+        let reasoning_info = model_registry::provider_info::<CopilotModelInfo>(SLUG, &model.id)
+            .or_else(|| {
+                self.models
+                    .lock()
+                    .unwrap()
+                    .get(&model.id)
+                    .map(CopilotModel::reasoning_info)
+                    .map(Arc::new)
+            });
         if let Some(info) = reasoning_info {
             responses::apply_responses_reasoning(
                 &mut body,
@@ -489,6 +490,7 @@ impl CopilotModel {
                 .any(|effort| effort == dialect::OFF),
             reasoning_efforts,
             adaptive_thinking: self.capabilities.supports.adaptive_thinking,
+            endpoint: self.endpoint(),
         }
     }
 
@@ -595,6 +597,7 @@ struct CopilotModelInfo {
     reasoning_efforts: Vec<Effort>,
     reasoning_off: bool,
     adaptive_thinking: bool,
+    endpoint: Endpoint,
 }
 
 #[derive(Deserialize)]
@@ -747,6 +750,7 @@ fn messages_body(
 
 fn effort_dialect(info: &CopilotModelInfo) -> EffortDialect<'_> {
     EffortDialect {
+        name: None,
         supported: if info.reasoning_efforts.is_empty() {
             dialect::PREFER_HIGH.supported
         } else {
@@ -755,6 +759,20 @@ fn effort_dialect(info: &CopilotModelInfo) -> EffortDialect<'_> {
         adaptive: (!info.adaptive_thinking).then_some(Effort::High),
         off: info.reasoning_off.then_some(dialect::OFF),
     }
+}
+
+fn adaptive_effort(model: &Model) -> Option<Effort> {
+    model_registry::provider_info::<CopilotModelInfo>(SLUG, &model.id)
+        .and_then(|info| listed_adaptive_effort(&info))
+}
+
+/// Only the responses endpoint renders `adaptive` through the dialect. The
+/// messages endpoint spells it natively and chat completions carries no
+/// reasoning at all.
+fn listed_adaptive_effort(info: &CopilotModelInfo) -> Option<Effort> {
+    (info.endpoint == Endpoint::Responses)
+        .then(|| effort_dialect(info).adaptive_effort())
+        .flatten()
 }
 
 fn guess_endpoint(model_id: &str) -> Endpoint {
@@ -839,6 +857,7 @@ mod tests {
     const OPUS_CACHE_WRITE: f64 = 6.25;
     const CLAUDE_SPEC: &str = "copilot/claude-opus-5";
     const REPLY: &str = "reply";
+    const SOL: &str = "gpt-6.1-sol";
 
     #[test]
     fn endpoint_prefers_messages_then_responses_then_chat() {
@@ -948,6 +967,27 @@ mod tests {
 
         assert!(model.is_enabled_chat_model());
         assert_eq!(model.model_info().tier, None);
+    }
+
+    /// On the responses endpoint `adaptive` is the dialect's level, snapped to
+    /// what the model lists. The Claude models report `adaptive_thinking` and
+    /// take the messages endpoint, which spells the mode natively.
+    #[test_case(RESPONSES_PATH, json!({"reasoning_effort": ["low", "high", "max"]}), Some(Effort::High); "responses sends a fixed level")]
+    #[test_case(RESPONSES_PATH, json!({"reasoning_effort": ["low", "medium"]}), Some(Effort::Medium); "the level snaps to what the model lists")]
+    #[test_case(RESPONSES_PATH, json!({"reasoning_effort": ["low", "high"], "adaptive_thinking": true}), None; "reported adaptive stays")]
+    #[test_case(MESSAGES_PATH, json!({"max_thinking_budget": 32_000}), None; "messages spells it natively")]
+    fn adaptive_effort_follows_the_endpoint_and_the_listing(
+        endpoint: &str,
+        supports: Value,
+        expected: Option<Effort>,
+    ) {
+        let listed: CopilotModel = serde_json::from_value(json!({
+            "id": SOL,
+            "supported_endpoints": [endpoint],
+            "capabilities": {"type": "chat", "supports": supports}
+        }))
+        .unwrap();
+        assert_eq!(listed_adaptive_effort(&listed.reasoning_info()), expected);
     }
 
     #[test_case(RESPONSES_PATH, true; "responses honors reasoning")]
@@ -1080,6 +1120,7 @@ mod tests {
             reasoning_efforts: vec![Effort::Low, Effort::Medium, Effort::High],
             reasoning_off: true,
             adaptive_thinking: false,
+            endpoint: Endpoint::Responses,
         };
         let dialect = effort_dialect(&info);
 

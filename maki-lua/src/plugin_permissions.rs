@@ -16,6 +16,7 @@ pub use maki_config::Permission;
 
 pub(crate) const MANIFEST_FILE: &str = "plugin.toml";
 pub(crate) const NET_HOSTS_KEY: &str = "net_hosts";
+const PROVIDERS_KEY: &str = "providers";
 const MIN_MAKI_VERSION: &str = "min_maki_version";
 const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -187,8 +188,11 @@ impl PluginPermissions {
         self.allowed[perm as usize]
     }
 
-    pub fn holds_all(&self) -> bool {
-        self.allowed.iter().all(|&allowed| allowed)
+    pub fn lacking(&self) -> impl Iterator<Item = Permission> + '_ {
+        Permission::ALL
+            .iter()
+            .copied()
+            .filter(|&perm| !self.is_allowed(perm))
     }
 
     /// Reaching what nobody declared costs every capability a tool can reach,
@@ -196,9 +200,11 @@ impl PluginPermissions {
     /// it is about starting turns, and every tool already runs inside one, so
     /// a plugin that may not start turns can still steer a call in one.
     pub fn holds_all_reach(&self) -> bool {
-        Permission::ALL
-            .iter()
-            .all(|&perm| perm == Permission::Agent || self.is_allowed(perm))
+        !self.lacking().any(Self::is_reach)
+    }
+
+    pub(crate) fn is_reach(perm: Permission) -> bool {
+        perm != Permission::Agent
     }
 
     pub fn from_manifest(manifest: &toml::Value) -> Self {
@@ -220,24 +226,28 @@ impl PluginPermissions {
         self.allowed[perm as usize] = value;
     }
 
-    pub fn guard<F, A, R>(&self, perm: Permission, lua: &Lua, f: F) -> LuaResult<Function>
+    /// The first of {needed} this set lacks, in the order the guard lists them.
+    pub(crate) fn first_denied(&self, needed: &[Permission]) -> Option<Permission> {
+        needed.iter().copied().find(|&perm| !self.is_allowed(perm))
+    }
+
+    /// A function that needs every permission in {needed}. Without one of
+    /// them it is replaced by a stub naming the first one missing.
+    pub fn guard<F, A, R>(&self, needed: &[Permission], lua: &Lua, f: F) -> LuaResult<Function>
     where
         F: Fn(&Lua, A) -> LuaResult<R> + Send + 'static,
         A: mlua::FromLuaMulti,
         R: IntoLuaMulti,
     {
-        if self.is_allowed(perm) {
-            lua.create_function(f)
-        } else {
-            lua.create_function(move |_, _: mlua::MultiValue| -> LuaResult<mlua::Value> {
-                Err(denied_error(perm))
-            })
+        match self.first_denied(needed) {
+            None => lua.create_function(f),
+            Some(perm) => denied_stub(lua, perm),
         }
     }
 
     pub fn guard_async<F, Fut, A, R>(
         &self,
-        perm: Permission,
+        needed: &[Permission],
         lua: &Lua,
         f: F,
     ) -> LuaResult<Function>
@@ -247,12 +257,9 @@ impl PluginPermissions {
         A: mlua::FromLuaMulti,
         R: IntoLuaMulti,
     {
-        if self.is_allowed(perm) {
-            lua.create_async_function(f)
-        } else {
-            lua.create_function(move |_, _: mlua::MultiValue| -> LuaResult<mlua::Value> {
-                Err(denied_error(perm))
-            })
+        match self.first_denied(needed) {
+            None => lua.create_async_function(f),
+            Some(perm) => denied_stub(lua, perm),
         }
     }
 }
@@ -325,7 +332,8 @@ impl fmt::Display for Missing {
         match self {
             Self::Permission(perm) => write!(
                 f,
-                "permission denied: '{perm}' not granted for this plugin (grant it in {MANIFEST_FILE} next to the plugin file)"
+                "permission denied: '{perm}' not granted for this plugin. {}",
+                grant_hint(&[*perm])
             ),
             Self::Hosts => write!(
                 f,
@@ -336,6 +344,18 @@ impl fmt::Display for Missing {
             ),
         }
     }
+}
+
+/// The one edit that closes a permission gap. Every key is named because a
+/// user `init.lua` with no manifest is denied everything, and a bare "denied"
+/// does not tell its author that a file is missing, let alone which one.
+pub(crate) fn grant_hint(perms: &[Permission]) -> String {
+    let keys = perms
+        .iter()
+        .map(|perm| format!("`{perm} = true`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Add {keys} under `[permissions]` in the {MANIFEST_FILE} next to the plugin file")
 }
 
 /// What a package's `plugin.toml` asks for.
@@ -349,11 +369,20 @@ impl fmt::Display for Missing {
 /// This is a distinct type so an effective grant can never be built by
 /// accident from a request alone.
 #[derive(Debug, Clone)]
-pub struct Requested(PluginPermissions);
+pub struct Requested {
+    permissions: PluginPermissions,
+    /// Catalog provider names the package takes over, as its manifest lists
+    /// them. Shown in the approval prompt so the user sees the package will
+    /// receive the key saved for each name.
+    providers: Vec<String>,
+}
 
 impl Requested {
     pub fn none() -> Self {
-        Self(PluginPermissions::denied())
+        Self {
+            permissions: PluginPermissions::denied(),
+            providers: Vec::new(),
+        }
     }
 
     pub fn from_manifest(manifest: &toml::Value) -> Self {
@@ -365,21 +394,40 @@ impl Requested {
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(false);
         }
-        Self(PluginPermissions {
-            allowed,
-            net_hosts: net_hosts_from_manifest(manifest),
-        })
+        Self {
+            permissions: PluginPermissions {
+                allowed,
+                net_hosts: net_hosts_from_manifest(manifest),
+            },
+            providers: providers_from_manifest(manifest),
+        }
     }
 
     pub fn is_requested(&self, perm: Permission) -> bool {
-        self.0.is_allowed(perm)
+        self.permissions.is_allowed(perm)
     }
 
     /// The hosts the manifest asks to reach, `None` for every host. A request,
     /// like every other name in here, so the approval store is what decides
     /// whether they are granted.
     pub fn net_hosts(&self) -> Option<&[String]> {
-        self.0.net_hosts.as_deref()
+        self.permissions.net_hosts.as_deref()
+    }
+
+    /// Every slug the manifest lists as registered by the package.
+    pub fn providers(&self) -> &[String] {
+        &self.providers
+    }
+
+    /// Slugs the request and the approval both name: what a load may
+    /// register. A manifest alone is a request, like every other name in
+    /// here, so a slug the approval never covered stays out.
+    pub fn granted_providers(&self, approved: &[String]) -> Vec<String> {
+        self.providers
+            .iter()
+            .filter(|slug| approved.contains(slug))
+            .cloned()
+            .collect()
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -394,7 +442,7 @@ impl Requested {
     /// user installed by hand, or a plugin bundled into the binary. Only a
     /// package maki downloaded has to be intersected with an approval.
     pub fn granted(self) -> PluginPermissions {
-        self.0
+        self.permissions
     }
 
     /// Effective permissions for a managed package: the request and the user's
@@ -407,11 +455,32 @@ impl Requested {
     pub fn intersect(&self, approved: &PluginPermissions) -> PluginPermissions {
         let mut out = PluginPermissions::denied();
         for &perm in Permission::ALL {
-            out.set(perm, self.0.is_allowed(perm) && approved.is_allowed(perm));
+            out.set(
+                perm,
+                self.permissions.is_allowed(perm) && approved.is_allowed(perm),
+            );
         }
-        out.set_net_hosts(self.0.net_hosts());
+        out.set_net_hosts(self.permissions.net_hosts());
         out
     }
+}
+
+/// `providers = ["greenpt"]` at the top level of `plugin.toml`.
+///
+/// Entries that are not strings are dropped, since a manifest cannot be
+/// trusted to be well formed and a malformed entry must not widen the list
+/// it appears in.
+fn providers_from_manifest(manifest: &toml::Value) -> Vec<String> {
+    manifest
+        .get(PROVIDERS_KEY)
+        .and_then(toml::Value::as_array)
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|slug| slug.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `[permissions] net_hosts = ["api.example.com", "*.example.com"]`.
@@ -474,6 +543,12 @@ pub(crate) fn requested_permissions_from_text(
         })
 }
 
+fn denied_stub(lua: &Lua, perm: Permission) -> LuaResult<Function> {
+    lua.create_function(move |_, _: mlua::MultiValue| -> LuaResult<mlua::Value> {
+        Err(denied_error(perm))
+    })
+}
+
 pub(crate) fn denied_error(perm: Permission) -> LuaError {
     let msg = Missing::Permission(perm).to_string();
     warn!(permission = %perm, "{msg}");
@@ -484,6 +559,15 @@ pub(crate) fn load_plugin_permissions(plugin_dir: Option<&Path>) -> PluginPermis
     load_plugin_manifest(plugin_dir)
         .as_ref()
         .map_or_else(PluginPermissions::denied, PluginPermissions::from_manifest)
+}
+
+/// The `providers` list a `plugin.toml` asks for. A plugin loaded straight
+/// from disk has no approval store behind it, so its own manifest is the grant.
+pub(crate) fn load_plugin_granted_providers(plugin_dir: Option<&Path>) -> Vec<String> {
+    load_plugin_manifest(plugin_dir)
+        .as_ref()
+        .map(|manifest| Requested::from_manifest(manifest).providers().to_vec())
+        .unwrap_or_default()
 }
 
 /// Host-side gate, run before any Lua from `plugin_dir` reaches the runtime.
@@ -631,7 +715,6 @@ mod tests {
         let mut p = PluginPermissions::trusted();
         p.set(Permission::Agent, false);
         assert!(p.holds_all_reach());
-        assert!(!p.holds_all());
 
         p.set(Permission::Env, false);
         assert!(!p.holds_all_reach());
@@ -725,6 +808,45 @@ mod tests {
         assert_eq!(hosts.as_deref().map(<[String]>::to_vec), expected);
     }
 
+    /// `providers` in the same shape: a list that is not there asks for
+    /// nothing, and a malformed entry must not widen what the prompt shows.
+    #[test_case("[package]\nname = \"p\"\n", Vec::new() ; "an_absent_list_takes_over_nothing")]
+    #[test_case(
+        "providers = [\"greenpt\"]\n",
+        vec!["greenpt".to_owned()] ;
+        "declared_names_are_carried"
+    )]
+    #[test_case(
+        "providers = [\"greenpt\", 7]\n",
+        vec!["greenpt".to_owned()] ;
+        "a_malformed_entry_widens_nothing"
+    )]
+    #[test_case("providers = \"greenpt\"\n", Vec::new() ; "not_a_list_takes_over_nothing")]
+    fn providers_from_a_manifest(manifest: &str, expected: Vec<String>) {
+        let value: toml::Value = toml::from_str(manifest).unwrap();
+        assert_eq!(
+            Requested::from_manifest(&value).providers(),
+            expected.as_slice()
+        );
+    }
+
+    /// The catalog names a load may take over are the ones the approval
+    /// covered, not the ones the manifest merely asks for.
+    #[test]
+    fn granted_providers_need_both_request_and_approval() {
+        const APPROVED: &str = "greenpt";
+        const UNAPPROVED: &str = "rival";
+        let value: toml::Value =
+            toml::from_str(&format!("providers = [{APPROVED:?}, {UNAPPROVED:?}]\n")).unwrap();
+        let requested = Requested::from_manifest(&value);
+
+        assert_eq!(
+            requested.granted_providers(&[APPROVED.to_owned()]),
+            [APPROVED.to_owned()]
+        );
+        assert_eq!(requested.granted_providers(&[]), Vec::<String>::new());
+    }
+
     #[test]
     fn a_requested_host_list_survives_intersection_with_an_approval() {
         let value: toml::Value =
@@ -764,7 +886,7 @@ mod tests {
         let lua = Lua::new();
         let perms = PluginPermissions::trusted();
         let func = perms
-            .guard(Permission::FsRead, &lua, |_, ()| Ok(42))
+            .guard(&[Permission::FsRead], &lua, |_, ()| Ok(42))
             .unwrap();
         let result: i32 = func.call(()).unwrap();
         assert_eq!(result, 42);
@@ -863,7 +985,7 @@ mod tests {
         let lua = Lua::new();
         let perms = PluginPermissions::denied();
         let func = perms
-            .guard(Permission::FsRead, &lua, |_, ()| Ok(42))
+            .guard(&[Permission::FsRead], &lua, |_, ()| Ok(42))
             .unwrap();
         let err = func.call::<i32>(()).unwrap_err();
         let msg = err.to_string();
