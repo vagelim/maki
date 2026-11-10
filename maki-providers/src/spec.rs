@@ -4,16 +4,16 @@ use maki_config::PROVIDER_BUILTINS;
 use maki_config::providers::{BuiltInProvider, Protocol, ProviderPlan};
 use maki_storage::StateDir;
 
+use crate::AgentError;
 use crate::manifest;
 use crate::model::{Model, ModelEntry, ModelFamily, ModelTier};
 use crate::pricing::PricingSchedule;
-use crate::provider::Provider;
+use crate::provider::{BoxFuture, Provider};
 use crate::providers::{
     ResolvedAuth, Timeouts, anthropic, aperture, copilot, custom, google, llama_cpp, ollama,
     openai, opencode, plugin, xai, zai,
 };
-use crate::types::ThinkingFallback;
-use crate::{AgentError, Effort};
+use crate::types::{ThinkingConfig, ThinkingFallback};
 
 /// The slugs a plugin may name as its `base`, in documentation order. A `base`
 /// borrows a bespoke `impl Provider` whole, so every entry must be a
@@ -60,15 +60,21 @@ pub struct ProviderSpec {
     /// borrows this row's protocol does not inherit it; see
     /// [`crate::Model::supports_deferred_tools`].
     pub supports_deferred_tools: bool,
-    /// The level a model here is sent `adaptive` as, or `None` where the API
-    /// picks the depth itself. A fn, because one provider can serve both
-    /// kinds of model. Read through [`Model::adaptive_effort`].
-    pub adaptive_effort: fn(&Model) -> Option<Effort>,
+    /// What a model here is sent for a thinking choice, so the badge and the
+    /// picker can show it. A fn, because one provider can serve models with
+    /// different levels. Read through [`crate::ThinkingConfig::shown`].
+    pub sends_thinking: fn(&Model, ThinkingConfig) -> ThinkingConfig,
     /// How the selected endpoint handles modes outside `thinking_fields`.
     /// `None` ignores the fields, `Some` names their fallback. This also says
     /// whether a toggle fragment can carry an explicit token budget.
     pub thinking_fields_fallback: fn(&Model) -> Option<ThinkingFallback>,
     pub accepts_arbitrary_models: bool,
+    /// The live listing is the account's entitlement: an answered listing is
+    /// the whole list, with no curated rows from [`ProviderSpec::models`]
+    /// appended, and tier defaults stay inside it. A 401/403 lists nothing,
+    /// the offline list leaves the provider to discovery, and any other
+    /// failure falls back to the curated rows.
+    pub catalog_is_authoritative: bool,
     pub fallback_max_output: Option<u32>,
     pub fallback_context_window: u32,
     /// This provider's curated table, embedded from `models/<slug>.toml`. Read
@@ -92,9 +98,9 @@ pub struct ProviderSpec {
     pub docs: GeneratedDocs,
 }
 
-/// For a provider whose API has an adaptive mode of its own.
-pub(crate) fn api_decides(_: &Model) -> Option<Effort> {
-    None
+/// For a provider whose API takes every choice as it is, `adaptive` included.
+pub(crate) fn sends_as_chosen(_: &Model, choice: ThinkingConfig) -> ThinkingConfig {
+    choice
 }
 
 /// For a provider whose ids all come from a live catalog.
@@ -109,6 +115,8 @@ pub type WithAuthFn = fn(Arc<Mutex<ResolvedAuth>>, Timeouts, Option<String>) -> 
 /// The second argument is the profile slug the provider runs under.
 pub type NewProfileFn = fn(&str, Timeouts) -> Result<Box<dyn Provider>, AgentError>;
 
+pub type ProfileLoginFn =
+    for<'a> fn(&'a StateDir, &'a str) -> BoxFuture<'a, Result<(), AgentError>>;
 pub type ProfileAuthFn = fn(&StateDir, &str) -> Result<(), AgentError>;
 
 /// How maki builds the provider this row describes.
@@ -138,7 +146,7 @@ pub struct Native {
 #[derive(Debug, Clone, Copy)]
 pub struct Profiles {
     pub new: NewProfileFn,
-    pub login: ProfileAuthFn,
+    pub login: ProfileLoginFn,
     pub logout: ProfileAuthFn,
 }
 

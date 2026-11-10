@@ -322,9 +322,8 @@ pub fn generation() -> u64 {
 }
 
 pub fn load_by_name(name: &str) -> Result<Theme, String> {
-    if let Some(path) = user_themes_dirs()
-        .map(|dir| dir.join(format!("{name}.toml")))
-        .find(|path| path.is_file())
+    if let Some(path) = user_themes_dir().map(|dir| dir.join(format!("{name}.toml")))
+        && path.is_file()
         && let Ok(toml) = std::fs::read_to_string(&path)
     {
         return Theme::from_toml(&toml).map_err(|e| format!("{}: {e}", path.display()));
@@ -336,14 +335,15 @@ pub fn load_by_name(name: &str) -> Result<Theme, String> {
         .unwrap_or_else(|| Err(format!("unknown theme: {name}")))
 }
 
-fn user_themes_dirs() -> impl Iterator<Item = PathBuf> {
-    maki_storage::paths::config_search_dirs()
-        .into_iter()
+fn user_themes_dir() -> Option<PathBuf> {
+    maki_storage::paths::config_dir()
+        .ok()
         .map(|dir| dir.join(THEMES_DIR))
 }
 
 pub fn all_theme_names() -> Vec<String> {
-    let user_names = user_themes_dirs()
+    let user_names = user_themes_dir()
+        .into_iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .flatten()
@@ -445,6 +445,7 @@ named_styles!(t => {
     "background" => Style::new().bg(t.background),
     "foreground" => Style::new().fg(t.foreground),
     "accent" => t.accent,
+    "shell_prefix" => t.shell_prefix,
     "active" => t.active,
     "keybind_key" => t.keybind_key,
     "keybind_desc" => t.keybind_desc,
@@ -531,6 +532,7 @@ pub struct Theme {
     pub index_keyword: Style,
     pub shell_prefix: Style,
     pub progress_bar: Style,
+    pub scrollbar_thumb: Style,
 
     pub syntax: syntect::highlighting::Theme,
 }
@@ -998,6 +1000,14 @@ impl Theme {
                     s
                 }
             },
+            scrollbar_thumb: {
+                // ListPicker paints highlighted rows over the scrollbar track,
+                // so the thumb carries its own bg instead of inheriting row
+                // backgrounds. Defaults to the window's own fg/bg colors.
+                let s = style("scrollbar_thumb");
+                s.fg(s.fg.unwrap_or(color("foreground")))
+                    .bg(s.bg.unwrap_or(color("background")))
+            },
             syntax,
         })
     }
@@ -1192,6 +1202,39 @@ mod tests {
                 "scope {scope} should resolve correctly"
             );
         }
+    }
+
+    #[test]
+    fn a_theme_without_colors_keeps_the_terminal_default_thumb() {
+        let theme = Theme::from_toml("[palette]\n[ui]\n").unwrap();
+        assert_eq!(
+            theme.scrollbar_thumb,
+            Style::new().fg(Color::Reset).bg(Color::Reset)
+        );
+    }
+
+    #[test]
+    fn scrollbar_thumb_defaults_to_the_theme_window_colors() {
+        let t = dracula();
+        assert_eq!(
+            t.scrollbar_thumb,
+            Style::new()
+                .fg(Color::Rgb(0xf8, 0xf8, 0xf2))
+                .bg(Color::Rgb(0x28, 0x2a, 0x36))
+        );
+    }
+
+    #[test]
+    fn scrollbar_thumb_keeps_its_own_explicit_colors() {
+        let toml = r##"
+[palette]
+magenta = "#ff00ff"
+[ui]
+scrollbar_thumb = { fg = "magenta", bg = "default" }
+"##;
+        let t = Theme::from_toml(toml).unwrap();
+        assert_eq!(t.scrollbar_thumb.fg, Some(Color::Rgb(0xff, 0x00, 0xff)));
+        assert_eq!(t.scrollbar_thumb.bg, Some(Color::Reset));
     }
 
     #[test]

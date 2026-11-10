@@ -3,21 +3,105 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use maki_agent::agent::tool_dispatch::silent_mutation_check;
 use maki_agent::cancel::CancelToken;
 use maki_agent::tools::{
     Deadline, FileKey, MAIN_TASK_ID, ToolAudience, ToolContext, ToolLive, ToolOutputMode,
 };
+use maki_agent::{AgentEvent, AgentSeed, TaskLabel, ToolPart};
 use maki_config::{AgentConfig, ToolOutputLines};
-use maki_storage::id::SessionRef;
-use mlua::{LuaSerdeExt, MultiValue, UserData, UserDataMethods, Value as LuaValue};
+use maki_storage::id::{MakiId, SessionRef};
+use mlua::{
+    AnyUserData, Function, LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods,
+    Value as LuaValue,
+};
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
 
-use crate::api::tool::ToolCallReply;
+use crate::api::tool::{LuaOutputFormat, ToolCallReply, extract_format};
 use crate::api::ui::buf::BufHandle;
-use crate::api::util::convert::json_to_lua;
-use crate::api::util::pair::Pair;
-use crate::runtime::{RestoreReason, active_task, lock_cell};
+use crate::api::util::convert::{TableExt, json_to_lua};
+use crate::api::util::pair::{Pair, err_pair, pair};
+use crate::background::BackgroundTasks;
+use crate::runtime::{
+    MoveOutcome, RestoreReason, SUBAGENT_SELF_MOVE_MSG, TaskHandle, active_task, lock_cell,
+    move_self,
+};
 
 const DEADLINE_ALREADY_SET_MSG: &str = "ctx:set_deadline() already called";
+const WRITE_TOOL: &str = "write";
+const BACKGROUND_HOOK_ALREADY_SET_MSG: &str = "ctx:on_background() already called";
+const NOT_A_MODEL_CALL_MSG: &str =
+    "on_background: only the handler of a model's tool call can move to the background";
+/// Model-facing: bash and task quote it when `background = true` cannot be
+/// honoured.
+const NESTED_CALL_MSG: &str = "background is ignored for a call inside batch or another \
+     tool; call the tool directly to run it in the background";
+const NO_BACKGROUND_HOOK_MSG: &str = "set_movable: call ctx:on_background() first";
+const NO_BACKGROUND_HOOK_FOR_MOVE_MSG: &str = "background: call ctx:on_background() first";
+const NESTED_PARTS_MSG: &str =
+    "set_parts: only a model's own call is a task, a call nested in another has no parts";
+const PART_STATUS_ERR: &str =
+    "set_parts: status must be \"working\", \"done\", \"error\" or \"cancelled\"";
+const NOT_MOVED_PART_MSG: &str = "report_part: the call has not moved to the background";
+const NO_PART_NOW_MSG: &str =
+    "report_part: the call stopped or replied, or nothing waits on it any more";
+const EXPIRE_BACKGROUND: &str = "background";
+const EXPIRE_TIMEOUT: &str = "timeout";
+
+/// What `ctx:set_deadline` does when the deadline passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeadlineExpire {
+    Timeout,
+    /// Move the call to the background instead, falling back to a timeout
+    /// when it cannot move.
+    Background,
+}
+
+impl DeadlineExpire {
+    fn parse(opts: Option<&Table>) -> mlua::Result<Self> {
+        let Some(opts) = opts else {
+            return Ok(Self::Timeout);
+        };
+        match opts.opt::<String>("expire")?.as_deref() {
+            None | Some(EXPIRE_TIMEOUT) => Ok(Self::Timeout),
+            Some(EXPIRE_BACKGROUND) => Ok(Self::Background),
+            Some(other) => Err(mlua::Error::runtime(format!(
+                "set_deadline: unknown expire {other:?}, expected \"{EXPIRE_TIMEOUT}\" or \"{EXPIRE_BACKGROUND}\""
+            ))),
+        }
+    }
+}
+
+/// Tells whoever draws the call whether a Ctrl+B press would move it now: the
+/// row's hint for a top-level call, the calling tool for a nested one. A row
+/// the press cannot move gets no hint at all.
+fn announce_movable(handle: &TaskHandle, agent: &AgentContext, movable: bool) {
+    let (live, sink) = {
+        let cell = lock_cell(handle);
+        (cell.live.clone(), cell.live_sink.clone())
+    };
+    if let Some(live) = live {
+        if could_move(agent) {
+            let _ = live.event_tx.send(AgentEvent::ToolMovable {
+                id: live.tool_use_id,
+                movable,
+            });
+        }
+    } else if let Some(sink) = sink {
+        let _ = sink.send(ToolLive::Movable(movable));
+    }
+}
+
+/// What the runtime asks before a move: a run to report to, and a live chat
+/// whose task tabs show the work.
+fn could_move(agent: &AgentContext) -> bool {
+    agent.mailbox.is_some()
+        && agent
+            .session_id
+            .as_ref()
+            .is_some_and(|session| AgentSeed::live(session.id()).is_some())
+}
 
 fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
     let shared = buf.borrow::<BufHandle>().map(|h| Arc::clone(&h.buf))?;
@@ -91,7 +175,7 @@ pub(crate) struct LuaCtx {
     /// re-rendered.
     session_id: Option<SessionRef>,
     task_id: Option<Arc<str>>,
-    pub(crate) finish_tx: Option<flume::Sender<ToolCallReply>>,
+    pub(crate) finish_tx: Option<oneshot::Sender<ToolCallReply>>,
 }
 
 enum Caps {
@@ -170,6 +254,10 @@ impl LuaCtx {
         }
     }
 
+    pub(crate) fn session(&self) -> Option<MakiId> {
+        self.session_id.as_ref().map(SessionRef::id)
+    }
+
     /// Dispatch capability: only handler ctxs can call `maki.agent.*`.
     pub(crate) fn agent(&self) -> Option<&AgentContext> {
         match &self.caps {
@@ -240,7 +328,7 @@ impl LuaCtx {
         format!("{method} not available in {} ctx", self.kind())
     }
 
-    fn cap_err_pair<T>(&self, method: &str) -> Pair<T> {
+    pub(crate) fn cap_err_pair<T>(&self, method: &str) -> Pair<T> {
         (None, Some(self.cap_err(method)))
     }
 }
@@ -274,6 +362,10 @@ impl UserData for LuaCtx {
         });
 
         methods.add_method("task_id", |_, this, ()| Ok(this.task_id().to_owned()));
+
+        methods.add_method("tool_use_id", |_, this, ()| {
+            Ok(this.agent().and_then(|agent| agent.tool_use_id.clone()))
+        });
 
         methods.add_method("restore_reason", |_, this, ()| {
             let Some(reason) = this.restore_reason() else {
@@ -323,21 +415,162 @@ impl UserData for LuaCtx {
             None => Ok(LuaValue::Nil),
         });
 
-        methods.add_method("set_deadline", |lua, this, secs: u64| {
-            if !matches!(this.caps, Caps::Handler { .. }) {
-                return Ok(this.cap_err_pair("set_deadline"));
-            }
+        methods.add_method(
+            "on_background",
+            |lua, this, hook: Function| -> mlua::Result<Pair<bool>> {
+                let Some(agent) = this.agent() else {
+                    return Ok(this.cap_err_pair("on_background"));
+                };
+                let Some(call) = &agent.call else {
+                    return Ok(err_pair(NOT_A_MODEL_CALL_MSG));
+                };
+                let handle = active_task(lua);
+                {
+                    let cell = lock_cell(&handle);
+                    if !cell.call.as_ref().is_some_and(|own| Arc::ptr_eq(own, call)) {
+                        return Ok(err_pair(NOT_A_MODEL_CALL_MSG));
+                    }
+                    if cell.background_hook.is_some() {
+                        return Err(mlua::Error::runtime(BACKGROUND_HOOK_ALREADY_SET_MSG));
+                    }
+                }
+                // Made outside the lock: allocating can run the GC, and a
+                // finalizer may want the same cell.
+                let key = lua.create_registry_value(hook)?;
+                lock_cell(&handle).background_hook = Some(Arc::new(key));
+                announce_movable(&handle, agent, true);
+                Ok((Some(true), None))
+            },
+        );
+
+        // A hook that would decline right now (a batch waiting on an edit)
+        // hides the hint until it would accept again.
+        methods.add_method("set_movable", |lua, this, movable: bool| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("set_movable"));
+            };
             let handle = active_task(lua);
-            let cell = handle.lock().unwrap_or_else(|e| e.into_inner());
-            if cell.deadline_secs.get().is_some() {
-                return Err(mlua::Error::runtime(DEADLINE_ALREADY_SET_MSG));
+            if lock_cell(&handle).background_hook.is_none() {
+                return Ok(err_pair(NO_BACKGROUND_HOOK_MSG));
             }
-            cell.deadline_secs.set(Some(secs));
-            cell.deadline
-                .set(Some(Instant::now() + Duration::from_secs(secs)));
-            cell.deadline_changed.notify(usize::MAX);
+            announce_movable(&handle, agent, movable);
             Ok((Some(true), None))
         });
+
+        // Parts hang under the model's own call, the only call with a tab in
+        // `/tasks`. A nested call has no tab, so it gets an error instead.
+        methods.add_method("set_parts", |lua, this, parts: Vec<Table>| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("set_parts"));
+            };
+            let Some(id) = agent.tool_use_id.clone() else {
+                return Ok(err_pair(NESTED_PARTS_MSG));
+            };
+            let parts = parts
+                .iter()
+                .map(|part| {
+                    Ok(ToolPart {
+                        id: part.get::<String>("id")?,
+                        name: part.get::<String>("name")?,
+                        tool: part.get::<String>("tool")?.into(),
+                        status: lua
+                            .from_value(part.get::<LuaValue>("status")?)
+                            .map_err(|_| mlua::Error::runtime(PART_STATUS_ERR))?,
+                        body: part
+                            .opt::<AnyUserData>("body")?
+                            .map(|body| body.borrow::<BufHandle>().map(|h| Arc::clone(&h.buf)))
+                            .transpose()?,
+                    })
+                })
+                .collect::<mlua::Result<Vec<_>>>()?;
+            let _ = agent.event_tx.send(AgentEvent::ToolParts { id, parts });
+            Ok((Some(true), None))
+        });
+
+        // The call moves itself through its own `on_background` hook, as if
+        // the user pressed Ctrl+B. Gated on the plugin's `agent` permission
+        // by the runtime.
+        methods.add_async_method("background", |lua, this, ()| async move {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("background"));
+            };
+            if agent.task_id.is_some() {
+                return Ok(err_pair(SUBAGENT_SELF_MOVE_MSG));
+            }
+            let Some(call) = agent.call.clone() else {
+                return Ok(err_pair(NOT_A_MODEL_CALL_MSG));
+            };
+            // A nested call shares its parent's scope but has no id of its own.
+            let Some(id) = agent.tool_use_id.clone() else {
+                return Ok(err_pair(NESTED_CALL_MSG));
+            };
+            // Nothing may hold the ctx borrow across the wait: the hook runs
+            // meanwhile and may call ctx methods.
+            drop(this);
+            let outcome = move_self(&lua, &id).await;
+            // Moved by a Ctrl+B press, before or during the wait: done all
+            // the same.
+            if call.home().is_some() {
+                return Ok((Some(true), None));
+            }
+            Ok(match outcome {
+                MoveOutcome::Moved => (Some(true), None),
+                MoveOutcome::NoHook => err_pair(NO_BACKGROUND_HOOK_FOR_MOVE_MSG),
+                MoveOutcome::NotMovable(reason) => (None, Some(reason)),
+            })
+        });
+
+        // In a moved call that runs other tools, a slow one should not hold
+        // back a quick one, so each result can go to the model as it lands.
+        methods.add_method("report_part", |lua, this, part: Table| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("report_part"));
+            };
+            let Some(home) = agent.call.as_ref().and_then(|call| call.home()) else {
+                return Ok(err_pair(NOT_MOVED_PART_MSG));
+            };
+            let tool: String = part.get("tool")?;
+            let name: Option<String> = part.opt("name")?;
+            let output: String = part.opt("output")?.unwrap_or_default();
+            let failed = part.opt_bool("is_error").unwrap_or(false);
+            let markdown = extract_format(&part) == LuaOutputFormat::Markdown;
+            let label = TaskLabel::new(&tool, name.as_deref());
+            if !BackgroundTasks::of(lua).report_part(&home.id, &label, failed, &output, markdown) {
+                return Ok(err_pair(NO_PART_NOW_MSG));
+            }
+            Ok((Some(true), None))
+        });
+
+        methods.add_method("backgrounded", |_, this, ()| {
+            Ok(this
+                .agent()
+                .and_then(|agent| agent.call.as_ref())
+                .is_some_and(|call| call.home().is_some()))
+        });
+
+        methods.add_method(
+            "set_deadline",
+            |lua, this, (secs, opts): (u64, Option<Table>)| {
+                if !matches!(this.caps, Caps::Handler { .. }) {
+                    return Ok(this.cap_err_pair("set_deadline"));
+                }
+                let expire = DeadlineExpire::parse(opts.as_ref())?;
+                let handle = active_task(lua);
+                let cell = lock_cell(&handle);
+                if cell.deadline_secs.get().is_some() {
+                    return Err(mlua::Error::runtime(DEADLINE_ALREADY_SET_MSG));
+                }
+                // Only a model call can move, anything else just times out.
+                if cell.call.is_some() {
+                    cell.deadline_expire.set(expire);
+                }
+                cell.deadline_secs.set(Some(secs));
+                cell.deadline
+                    .set(Some(Instant::now() + Duration::from_secs(secs)));
+                cell.deadline_changed.send_replace(());
+                Ok((Some(true), None))
+            },
+        );
 
         // The matching check before a write is not exposed: the dispatcher
         // runs it under the file lock for every tool declaring `mutable_path`,
@@ -352,6 +585,18 @@ impl UserData for LuaCtx {
             Ok((Some(true), None))
         });
 
+        // A plugin that changes the disk itself has no tool call to hang a
+        // prompt on, so this says yes only where the write tool would run
+        // without asking anyone.
+        methods.add_method("can_write", |_, this, path: String| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("can_write"));
+            };
+            Ok(pair(
+                silent_mutation_check(agent, WRITE_TOOL, &path).map(|()| true),
+            ))
+        });
+
         methods.add_async_method(
             "load_instructions",
             |_, this, dir_path: String| async move {
@@ -360,23 +605,27 @@ impl UserData for LuaCtx {
                 };
                 let loaded = agent.loaded_instructions.clone();
                 let call = agent.call_instructions.clone();
+                let files = Arc::clone(&agent.instruction_files);
                 // Nothing may hold the ctx borrow across the wait: a cancel
                 // hook firing meanwhile needs `ctx:finish`, which takes it
                 // mutably.
                 drop(this);
-                let blocks = smol::unblock(move || {
+                let blocks = spawn_blocking(move || {
                     let cwd = std::env::current_dir().unwrap_or_default();
                     let abs = resolve_abs_with_cwd(dir_path, &cwd);
-                    maki_agent::find_subdirectory_instructions(&abs, &cwd, &loaded)
+                    maki_agent::find_subdirectory_instructions(&abs, &cwd, &loaded, &files)
                 })
-                .await;
+                .await
+                .map_err(mlua::Error::external)?;
                 call.record(blocks);
                 Ok((Some(true), None))
             },
         );
 
-        methods.add_method("is_instruction_file", |_, _, name: String| {
-            Ok(maki_agent::is_instruction_file(&name))
+        methods.add_method("is_instruction_file", |_, this, name: String| {
+            Ok(this.agent().is_some_and(|agent| {
+                maki_agent::is_instruction_file(&agent.instruction_files, &name)
+            }))
         });
 
         methods.add_method_mut("finish", |lua, this, val: LuaValue| {
@@ -412,9 +661,12 @@ mod tests {
     use maki_agent::tools::test_support::stub_ctx_with;
     use maki_agent::tools::{LocalTool, ToolAudience};
     use maki_agent::{AgentMode, InstructionBlock};
+    use mlua::Lua;
     use test_case::test_case;
 
     use super::*;
+    use crate::runtime::test_support::call_scope;
+    use crate::runtime::{TaskCell, TaskScope};
 
     const TOOL_USE_ID: &str = "tu-1";
     const INSTRUCTION_PATH: &str = "/tmp/nested/AGENTS.md";
@@ -535,6 +787,35 @@ mod tests {
         assert_eq!(LuaCtx::handler(&ctx).task_id(), expected);
         assert_eq!(LuaCtx::start(&ctx).task_id(), expected);
         assert_eq!(LuaCtx::restore(restore_ctx(&ctx)).task_id(), expected);
+    }
+
+    #[test]
+    fn a_second_on_background_raises() {
+        let lua = Lua::new();
+        let (call, _run, _) = call_scope(false);
+        let mut ctx = populated_ctx();
+        ctx.call = Some(Arc::clone(&call));
+        let mut cell = TaskCell::new(call.cancel().clone(), None, None);
+        cell.call = Some(call);
+        let scope = TaskScope::new(&lua, cell);
+        let _active = scope.enter();
+        let handler = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+
+        let (ok, err): (bool, String) = lua
+            .load(
+                r#"
+                local ctx = ...
+                local hook = function() end
+                ctx:on_background(hook)
+                local ok, err = pcall(ctx.on_background, ctx, hook)
+                return ok, tostring(err)
+                "#,
+            )
+            .call(handler)
+            .unwrap();
+
+        assert!(!ok);
+        assert!(err.contains(BACKGROUND_HOOK_ALREADY_SET_MSG), "{err}");
     }
 
     /// A plain-table ctx that names no reason must read as a rerender: side

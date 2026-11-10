@@ -14,12 +14,13 @@ use maki_agent::tools::Tool;
 use maki_agent::tools::registry::{RegisteredTool, ToolRegistry};
 use maki_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, validate};
 use maki_agent::tools::{
-    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
+    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
     PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation,
     ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, BufferSnapshot, ImageMediaType, ImageSource, SharedBuf, TextOutput, ToolOutput,
+    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
+    ToolOutput,
 };
 use maki_config::{Effect, PermissionRule, ToolKey, ToolOutputLines};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -28,9 +29,12 @@ use mlua::{
     Value as LuaValue,
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio::time::sleep;
 
 use crate::api::image::LuaImage;
 use crate::api::options::{PluginOpts, register_options__doc, register_options__register};
+use crate::api::slot::permission_list;
 use crate::api::ui::buf::{BufHandle, line_to_lua};
 use crate::api::util::command::{
     CommandEntry, CommandHandlerMap, LuaCommandWriter, UiAction, publish_command_snapshot,
@@ -39,10 +43,12 @@ use crate::api::util::command::{
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json};
 use crate::api::util::ctx::{LuaCtx, RestoreCtx};
 use crate::api::util::pair::{Pair, try_pair};
-use crate::plugin_permissions::{MANIFEST_FILE, Permission, PluginPermissions, PluginReach};
+use crate::plugin_permissions::{
+    MANIFEST_FILE, Permission, PluginPermissions, PluginReach, require,
+};
 use crate::runtime::{
-    HintContent, LiveCtx, PromptHintCallbacks, PromptHintRegistration, PromptTarget, Request,
-    command_depth,
+    HintContent, Lineage, LiveCtx, PromptHintCallbacks, PromptHintRegistration, PromptTarget,
+    Request,
 };
 
 const TOOL_NAME_MAX: usize = 64;
@@ -54,6 +60,9 @@ const PERMISSION_RULE_KEYS: &[&str] = &["tool", "scope", "effect"];
 const MAX_HINT_CONTENT_SIZE: usize = 1024 * 1024;
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PLAIN_HEADER_STYLE: &str = "tool";
+pub const PERMISSION_SHAPE_ERR: &str = "must give 'permission' as one permission name, e.g. permission = \"fs_read\", or {} when the tool reaches nothing past the conversation";
+pub const INERT_WITH_SCOPES_ERR: &str = "declares permission = {}, so it has nothing to prompt for. Remove 'permission_scopes', or name the capability it prompts for";
+pub const INERT_WITH_MUTABLE_PATH_ERR: &str = "writes the file named in 'mutable_path', so it reaches 'fs_write'. Declare permission = \"fs_write\" instead of {}";
 
 type DescribeFn = Box<dyn Fn(&str, &str, &Value) -> Option<String>>;
 
@@ -141,30 +150,91 @@ pub(crate) struct ToolPermission<S> {
     pub(crate) scopes: Option<S>,
 }
 
-impl ToolPermission<PermissionScopeSpec> {
-    pub(crate) fn kind(&self) -> ToolPermission<PermissionScopeKind> {
-        ToolPermission {
-            permission: self.permission,
-            scopes: self.scopes.as_ref().map(PermissionScopeSpec::kind),
+/// `permission = {}` or one capability. Kept as one enum so `{}` can never
+/// carry scopes.
+pub(crate) enum DeclaredReach<S> {
+    Inert,
+    Capability(ToolPermission<S>),
+}
+
+impl<S> DeclaredReach<S> {
+    fn scopes(&self) -> Option<&S> {
+        match self {
+            Self::Inert => None,
+            Self::Capability(p) => p.scopes.as_ref(),
+        }
+    }
+
+    pub(crate) fn into_scopes(self) -> Option<S> {
+        match self {
+            Self::Inert => None,
+            Self::Capability(p) => p.scopes,
         }
     }
 }
 
-pub(crate) struct PendingTool {
+impl DeclaredReach<PermissionScopeSpec> {
+    pub(crate) fn kind(&self) -> DeclaredReach<PermissionScopeKind> {
+        match self {
+            Self::Inert => DeclaredReach::Inert,
+            Self::Capability(p) => DeclaredReach::Capability(ToolPermission {
+                permission: p.permission,
+                scopes: p.scopes.as_ref().map(PermissionScopeSpec::kind),
+            }),
+        }
+    }
+}
+
+const NEEDS_BACKGROUND_KEY: &str = "needs_background";
+
+/// What a tool offers only to a session whose model can move a call to the
+/// background itself.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundOnly {
+    pub(crate) tool: bool,
+    pub(crate) params: Vec<String>,
+}
+
+impl BackgroundOnly {
+    fn from_spec(spec: &Table, schema: &Value) -> LuaResult<Self> {
+        let params = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, param)| param.get(NEEDS_BACKGROUND_KEY) == Some(&Value::Bool(true)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        Ok(Self {
+            tool: spec_opt(spec, NEEDS_BACKGROUND_KEY, "a boolean")?.unwrap_or(false),
+            params,
+        })
+    }
+}
+
+/// What `register_tool` declared, carried unchanged from the pending entry
+/// into the registered tool.
+#[derive(Clone)]
+pub(crate) struct ToolMeta {
     pub(crate) name: Arc<str>,
     pub(crate) description: String,
     pub(crate) schema: &'static ParamSchema,
     pub(crate) audience: ToolAudience,
     pub(crate) kind: Option<Arc<str>>,
-    pub(crate) handler_key: RegistryKey,
-    pub(crate) header_key: Option<RegistryKey>,
-    pub(crate) restore_key: Option<RegistryKey>,
-    pub(crate) start_key: Option<RegistryKey>,
-    pub(crate) permission: Option<ToolPermission<PermissionScopeSpec>>,
     pub(crate) mutable_path_field: Option<Arc<str>>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) start_annotation: Option<StartAnnotation>,
     pub(crate) examples: Option<Value>,
+    pub(crate) background_only: BackgroundOnly,
+}
+
+pub(crate) struct PendingTool {
+    pub(crate) meta: ToolMeta,
+    pub(crate) handler_key: RegistryKey,
+    pub(crate) header_key: Option<RegistryKey>,
+    pub(crate) restore_key: Option<RegistryKey>,
+    pub(crate) start_key: Option<RegistryKey>,
+    pub(crate) permission: Option<DeclaredReach<PermissionScopeSpec>>,
     pub(crate) describe_key: Option<RegistryKey>,
 }
 
@@ -178,7 +248,8 @@ impl PendingTool {
             self.restore_key,
             self.start_key,
             self.describe_key,
-            self.permission.and_then(|p| p.scopes?.callback_key()),
+            self.permission
+                .and_then(|p| p.into_scopes()?.callback_key()),
         ]
         .into_iter()
         .flatten()
@@ -194,42 +265,39 @@ pub(crate) struct PendingRule {
     tool: Arc<str>,
     scope: String,
     effect: Effect,
+    /// What the plugin held for the code that declared the rule, which a
+    /// [`Ceiling`] may have cut below its grants.
+    ///
+    /// [`Ceiling`]: crate::plugin_permissions::Ceiling
+    granted: PluginPermissions,
 }
 
 pub(crate) type PendingRules = Arc<Mutex<Vec<PendingRule>>>;
 
 pub(crate) struct LuaTool {
-    pub(crate) name: Arc<str>,
-    pub(crate) description: String,
-    pub(crate) schema: &'static ParamSchema,
-    pub(crate) audience: ToolAudience,
-    pub(crate) kind: Option<Arc<str>>,
+    pub(crate) meta: ToolMeta,
     pub(crate) tx: Sender<Request>,
     pub(crate) plugin: Arc<str>,
     pub(crate) has_header_fn: bool,
     pub(crate) has_start_fn: bool,
-    pub(crate) permission: Option<ToolPermission<PermissionScopeKind>>,
-    pub(crate) mutable_path_field: Option<Arc<str>>,
-    pub(crate) timeout: Option<Duration>,
-    pub(crate) start_annotation: Option<StartAnnotation>,
-    pub(crate) examples: Option<Value>,
+    pub(crate) permission: Option<DeclaredReach<PermissionScopeKind>>,
     pub(crate) has_describe_fn: bool,
 }
 
 impl Tool for LuaTool {
     fn name(&self) -> &str {
-        &self.name
+        &self.meta.name
     }
 
     fn description(&self, ctx: &DescriptionContext) -> Cow<'_, str> {
         if !self.has_describe_fn {
-            return Cow::Borrowed(&self.description);
+            return Cow::Borrowed(&self.meta.description);
         }
         let dctx = dctx_json(ctx);
-        if let Some(result) = local_describe(&self.plugin, &self.name, &dctx) {
+        if let Some(result) = local_describe(&self.plugin, &self.meta.name, &dctx) {
             return match result {
                 Some(s) => Cow::Owned(s),
-                None => Cow::Borrowed(&self.description),
+                None => Cow::Borrowed(&self.meta.description),
             };
         }
         let (reply_tx, reply_rx) = flume::bounded(1);
@@ -237,7 +305,7 @@ impl Tool for LuaTool {
             .tx
             .send(Request::Describe {
                 plugin: Arc::clone(&self.plugin),
-                tool: Arc::clone(&self.name),
+                tool: Arc::clone(&self.meta.name),
                 dctx,
                 reply: reply_tx,
             })
@@ -247,41 +315,60 @@ impl Tool for LuaTool {
                 Ok(Some(s)) => return Cow::Owned(s),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(
-                    tool = %self.name,
+                    tool = %self.meta.name,
                     error = %e,
                     "describe round trip failed; falling back to static description"
                 ),
             }
         }
-        Cow::Borrowed(&self.description)
+        Cow::Borrowed(&self.meta.description)
     }
 
     fn schema(&self) -> Value {
-        to_json_schema(self.schema)
+        to_json_schema(self.meta.schema)
+    }
+
+    fn offered_schema(&self, background: bool) -> Option<Value> {
+        if background {
+            return Some(self.schema());
+        }
+        if self.meta.background_only.tool {
+            return None;
+        }
+        let mut schema = self.schema();
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for param in &self.meta.background_only.params {
+                properties.remove(param);
+            }
+        }
+        Some(schema)
     }
 
     fn audience(&self) -> ToolAudience {
-        self.audience
+        self.meta.audience
     }
 
     fn tool_kind(&self) -> Option<&str> {
-        self.kind.as_deref()
+        self.meta.kind.as_deref()
     }
 
     fn examples(&self) -> Option<Value> {
-        self.examples.clone()
+        self.meta.examples.clone()
     }
 
     fn reach(&self) -> Option<ToolReach> {
-        self.permission.as_ref().map(|p| ToolReach {
-            permission: p.permission,
-            prompted: p.scopes.is_some(),
+        self.permission.as_ref().map(|declared| match declared {
+            DeclaredReach::Inert => ToolReach::Inert,
+            DeclaredReach::Capability(p) => ToolReach::Capability {
+                permission: p.permission,
+                prompted: p.scopes.is_some(),
+            },
         })
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        let validated = validate(self.schema, input.clone())?;
-        let permission_state = match self.permission.as_ref().and_then(|p| p.scopes.as_ref()) {
+        let validated = validate(self.meta.schema, input.clone())?;
+        let permission_state = match self.permission.as_ref().and_then(DeclaredReach::scopes) {
             Some(PermissionScopeKind::Field(field)) => {
                 let scope = validated.get(field.as_ref()).and_then(|v| v.as_str());
                 PermissionState::Ready(Some(match scope {
@@ -293,16 +380,16 @@ impl Tool for LuaTool {
             None => PermissionState::Ready(None),
         };
         Ok(Box::new(LuaToolInvocation {
-            tool: Arc::clone(&self.name),
+            tool: Arc::clone(&self.meta.name),
             plugin: Arc::clone(&self.plugin),
             has_header_fn: self.has_header_fn,
             has_start_fn: self.has_start_fn,
             input: validated,
             tx: self.tx.clone(),
             permission_state,
-            mutable_path_field: self.mutable_path_field.clone(),
-            timeout: self.timeout,
-            start_annotation: self.start_annotation.clone(),
+            mutable_path_field: self.meta.mutable_path_field.clone(),
+            timeout: self.meta.timeout,
+            start_annotation: self.meta.start_annotation.clone(),
         }))
     }
 }
@@ -330,7 +417,7 @@ impl ToolInvocation for LuaToolInvocation {
         if !self.has_header_fn {
             return HeaderFuture::Ready(HeaderResult::plain(self.tool.to_string()));
         }
-        let (reply_tx, reply_rx) = flume::bounded::<HeaderResult>(1);
+        let (reply_tx, reply_rx) = oneshot::channel::<HeaderResult>();
         let tool = Arc::clone(&self.tool);
         let plugin = Arc::clone(&self.plugin);
         let input = self.input.clone();
@@ -351,7 +438,6 @@ impl ToolInvocation for LuaToolInvocation {
                     return HeaderResult::plain(fallback);
                 }
                 reply_rx
-                    .recv_async()
                     .await
                     .unwrap_or_else(|_| HeaderResult::plain(fallback))
             }),
@@ -383,7 +469,7 @@ impl ToolInvocation for LuaToolInvocation {
         let Some(id) = id else {
             return Box::pin(std::future::ready(()));
         };
-        let (reply_tx, reply_rx) = flume::bounded::<()>(1);
+        let (reply_tx, reply_rx) = oneshot::channel::<()>();
         let req = Request::StartTool {
             plugin: Arc::clone(&self.plugin),
             tool: Arc::clone(&self.tool),
@@ -399,7 +485,7 @@ impl ToolInvocation for LuaToolInvocation {
         let tx = self.tx.clone();
         Box::pin(async move {
             if tx.send_async(req).await.is_ok() {
-                let _ = reply_rx.recv_async().await;
+                let _ = reply_rx.await;
             }
         })
     }
@@ -408,7 +494,7 @@ impl ToolInvocation for LuaToolInvocation {
         match &self.permission_state {
             PermissionState::Ready(v) => Box::pin(std::future::ready(v.clone())),
             PermissionState::NeedsCompute => {
-                let (reply_tx, reply_rx) = flume::bounded(1);
+                let (reply_tx, reply_rx) = oneshot::channel();
                 let tx = self.tx.clone();
                 let plugin = Arc::clone(&self.plugin);
                 let tool = Arc::clone(&self.tool);
@@ -427,7 +513,7 @@ impl ToolInvocation for LuaToolInvocation {
                     {
                         return Some(PermissionScopes::force_prompt(fallback));
                     }
-                    match reply_rx.recv_async().await {
+                    match reply_rx.await {
                         Ok(Some(scopes)) => Some(scopes),
                         _ => Some(PermissionScopes::force_prompt(fallback)),
                     }
@@ -465,7 +551,7 @@ impl ToolInvocation for LuaToolInvocation {
                 Err(e) => return Err(e).into(),
             };
 
-            let (reply_tx, reply_rx) = flume::bounded::<ToolCallReply>(1);
+            let (reply_tx, reply_rx) = oneshot::channel::<ToolCallReply>();
             let live = ctx.tool_use_id.clone().map(|id| LiveCtx {
                 event_tx: ctx.event_tx.clone(),
                 tool_use_id: id,
@@ -489,15 +575,14 @@ impl ToolInvocation for LuaToolInvocation {
                 return Err("lua thread disconnected".to_string()).into();
             }
 
-            let recv = async { Some(reply_rx.recv_async().await) };
+            let recv = async { Some(reply_rx.await) };
+            let call = ctx.call.as_deref();
+            let own_call = call.is_some_and(|call| ctx.tool_use_id.as_deref() == Some(call.id()));
             let result = match effective_secs {
-                Some(secs) => {
-                    futures_lite::future::race(recv, async move {
-                        smol::Timer::after(Duration::from_secs(secs)).await;
-                        None
-                    })
-                    .await
-                }
+                Some(secs) => tokio::select! {
+                    reply = recv => reply,
+                    () = backstop(Duration::from_secs(secs), call, own_call) => None,
+                },
                 None => recv.await,
             };
 
@@ -510,9 +595,9 @@ impl ToolInvocation for LuaToolInvocation {
                 ))
                 .into(),
                 Some(Err(_)) => Err("lua thread disconnected".to_string()).into(),
-                Some(Ok(reply)) => {
+                Some(Ok(mut reply)) => {
                     if let Some(ref id) = ctx.tool_use_id {
-                        if let Some(live_buf) = reply.live_buf {
+                        if let Some(live_buf) = reply.live_buf.take() {
                             crate::runtime::send_render_event(
                                 &ctx.event_tx,
                                 id,
@@ -524,42 +609,50 @@ impl ToolInvocation for LuaToolInvocation {
                             );
                         }
                         crate::runtime::RestoreReply {
-                            body: reply.snapshot,
-                            header: reply.header,
+                            body: reply.snapshot.take(),
+                            header: reply.header.take(),
                         }
                         .emit(id, None, &ctx.event_tx);
                     }
-                    let format = reply.format;
-                    let image = reply.image;
-                    let state = reply.state;
-                    ToolExecResult {
-                        output: reply.result.map(|s| {
-                            if let Some(source) = image {
-                                ToolOutput::Image { source, text: s }
-                            } else if let Some(diff) = reply.diff {
-                                ToolOutput::Diff {
-                                    summary: s,
-                                    path: diff.path,
-                                    before: diff.before,
-                                    after: diff.after,
-                                }
-                            } else {
-                                let inner = TextOutput {
-                                    state,
-                                    ..TextOutput::from(s)
-                                };
-                                match format {
-                                    LuaOutputFormat::Markdown => ToolOutput::Markdown(inner),
-                                    LuaOutputFormat::Plain => ToolOutput::Plain(inner),
-                                }
-                            }
-                        }),
-                        annotation: reply.annotation,
-                        written_path: reply.written_path,
-                    }
+                    reply.into_exec_result()
                 }
             }
         })
+    }
+}
+
+/// Ends the wait after {timeout}, unless {call} moved to the background
+/// first. A moved call, and every call nested in it, runs until its work ends
+/// or someone stops it.
+///
+/// A move and the timeout can land at the same moment. For the model call
+/// itself ({own_call}) the timeout ends the call through the same trigger a
+/// move claims, so only one wins: the receipt is the reply, or the move finds
+/// the call already ended.
+async fn backstop(timeout: Duration, call: Option<&CallScope>, own_call: bool) {
+    let Some(call) = call else {
+        sleep(timeout).await;
+        return;
+    };
+    let lapsed = async {
+        sleep(timeout).await;
+        if own_call {
+            call.end()
+        } else {
+            call.home().is_none()
+        }
+    };
+    let moved = async {
+        call.moved().await;
+        false
+    };
+    let ended = tokio::select! {
+        biased;
+        ended = lapsed => ended,
+        ended = moved => ended,
+    };
+    if !ended {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -606,7 +699,7 @@ fn parse_hint_content(lua: &Lua, spec: &Table, target: PromptTarget) -> LuaResul
     if !spec.contains_key("content")? {
         return Err(mlua::Error::runtime("'content' is required"));
     }
-    match spec.get("content")? {
+    match spec.get::<LuaValue>("content")? {
         LuaValue::String(s) => {
             let text = s.to_string_lossy();
             if text.is_empty()
@@ -691,6 +784,7 @@ fn register_prompt(
 /// to decide when to use the tool), a JSON Schema for the input, and a handler
 /// function. The handler receives `(input, ctx)` and returns either a plain
 /// string or a table with richer output fields.
+/// Invalid UTF-8 in the returned text becomes U+FFFD.
 ///
 /// `ctx:output_mode()` returns "compact" when the result goes to the model and
 /// "full" when code such as `code_execution` made the call. Apply output limits
@@ -723,9 +817,10 @@ fn register_prompt(
 ///   describe        (function) Optional. Returns a custom description string for the current context.
 ///   examples        (table)    Optional. Array of example input objects for documentation.
 ///   permission_scopes (string|function) Field name in schema (string) or `function(input)` returning a list of path scopes that need write permission. Declaring it is what puts the tool in front of the permission prompt, and it requires `permission`.
-///   permission      (string)   The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. A tool declaring neither costs those plugins every permission.
+///   permission      (string|table) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the tool reaches nothing past the conversation it runs in: its handler calls no guarded `maki` function and no other tool. `{}` is the tool form of `capability = {}` on slots and actions, needs no grant, makes the tool free to hand to a session, and cannot go with `permission_scopes` or `mutable_path`. Older maki versions refuse `{}`, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
 ///   mutable_path    (string)   Schema field name (type: string) for the primary path the tool writes. Required with `permission = "fs_write"`. Declaring it is what gets the tool, from the dispatcher and never from the handler: serialization of concurrent calls on that file, the stale-read rejection, the plan-mode block, and the permission boundary check.
 ///   start_annotation (string|table) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
+///   needs_background (boolean) Offer the tool only to a model that can move a call to the background itself: the main agent of a session where background tasks are on. Default: false. A schema property can set the same key to hide just that (optional) parameter. The choice is made when the session's tool list is built, and a call that names a hidden parameter still validates.
 /// @return
 /// @example
 /// maki.api.register_tool({
@@ -793,8 +888,9 @@ fn register_tool(
 /// })
 #[lua_fn]
 fn register_permission_rule(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] pending_rules: PendingRules,
+    #[ctx] reach: PluginReach,
     spec: Table,
 ) -> LuaResult<()> {
     for entry in spec.pairs::<String, LuaValue>() {
@@ -860,6 +956,7 @@ fn register_permission_rule(
             tool,
             scope,
             effect,
+            granted: reach.permissions().now(lua),
         });
     Ok(())
 }
@@ -906,7 +1003,7 @@ fn allow_is_delegated(
         // Disabled by config, or owned by a plugin nobody loaded.
         return dropped("no such tool is registered");
     };
-    let Some(ToolReach {
+    let Some(ToolReach::Capability {
         permission: required,
         prompted: true,
     }) = registered.tool.reach()
@@ -915,7 +1012,7 @@ fn allow_is_delegated(
             "the tool declares no permission_scopes, so it is never permission checked",
         );
     };
-    permissions.is_allowed(required)
+    (permissions.is_allowed(required) && rule.granted.is_allowed(required))
         || dropped(&format!(
             "allowing it exposes '{required}', which this plugin was not granted"
         ))
@@ -1005,12 +1102,12 @@ async fn run_command(
     #[ctx] caller: PluginReach,
     cmdline: String,
 ) -> LuaResult<Pair<bool>> {
-    let depth = command_depth(&lua).saturating_add(1);
+    let depth = Lineage::current(&lua).command_depth.saturating_add(1);
     let reply = try_pair!(
         ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::RunCommand {
             cmdline,
             depth,
-            caller,
+            caller: caller.now(&lua),
             reply_tx,
         })
         .await
@@ -1122,9 +1219,14 @@ fn set_prompt(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> 
 /// Each entry has the tool's name, schema, audiences, and an `enabled` flag.
 /// Describe callbacks are not invoked (the static description is used).
 ///
+/// `permission` is what the tool reaches, as a list like `get_slots`
+/// `capability`: `{ "fs_read" }`, `{}` when it reaches nothing, or nil when
+/// it declared none, which costs every permission. A tool registered with
+/// `permission = "fs_read"` reads back as `{ "fs_read" }`.
+///
 /// @param opts table? Options:
 ///   config (table) Optional config table with a `disabled_tools` string[] field used to compute the `enabled` flag on each entry.
-/// @return (table[]) Array of tool entries: { name, schema, audiences, kind?, enabled }.
+/// @return (table[]) Array of tool entries: { name, schema, audiences, kind?, permission?, enabled }.
 /// @example
 /// local tools = maki.api.get_tools()
 /// for _, t in ipairs(tools) do
@@ -1166,8 +1268,16 @@ fn get_tools(lua: &Lua, opts: Option<Table>) -> LuaResult<Table> {
 /// `server__tool` shaped name resolves whether or not a server offers it,
 /// so this is not an existence check for MCP tools.
 ///
+/// `background_params` lists the parameters marked `needs_background`,
+/// which only a session that can move calls to the background sees.
+///
+/// `permission` is what the tool reaches, as a list like `get_slots`
+/// `capability`: `{ "fs_read" }`, `{}` when it reaches nothing, or nil when
+/// it declared none, which costs every permission. MCP tools and
+/// `tool_search` declare none.
+///
 /// @param name string Exact tool name.
-/// @return (table|nil) Tool entry with fields { name, schema, audiences, kind?, header?, restore?, format? }, or nil if not found.
+/// @return (table|nil) Tool entry with fields { name, schema, audiences, kind?, permission?, background_params?, header?, restore?, format? }, or nil if not found.
 /// @example
 /// local t = maki.api.get_tool("bash")
 /// if t then
@@ -1206,7 +1316,7 @@ lua_table! {
     /// maki.api.register_prompt_hint({ slot = "tool_usage", content = "..." })
     /// ```
     extend "maki.api" => pub(crate) fn add_tool_fns(pending: PendingTools, pending_rules: PendingRules, reach: PluginReach, plugin: Arc<str>, opts: PluginOpts), DOCS [
-        register_tool(pending, reach), register_permission_rule(pending_rules), register_command(plugin, reach),
+        register_tool(pending, reach), register_permission_rule(pending_rules, reach), register_command(plugin, reach),
         register_prompt_hint(plugin), register_options(plugin, opts), set_prompt(plugin),
         get_tools, get_tool,
         manual run_command,
@@ -1244,14 +1354,7 @@ fn routed_tool_entry(lua: &Lua, name: String) -> LuaResult<LuaValue> {
     };
     let t = lua.create_table()?;
     t.set("name", name.as_str())?;
-    t.set(
-        "format",
-        if view.markdown {
-            LUA_FORMAT_MARKDOWN
-        } else {
-            LUA_FORMAT_PLAIN
-        },
-    )?;
+    t.set("format", format_name(view.markdown))?;
     let summary = {
         let name = name.clone();
         lua.create_function(move |lua, input: LuaValue| {
@@ -1265,13 +1368,36 @@ fn routed_tool_entry(lua: &Lua, name: String) -> LuaResult<LuaValue> {
 
 fn tool_entry_to_lua(lua: &Lua, entry: &RegisteredTool) -> LuaResult<Table> {
     let t = lua.create_table()?;
+    let schema = entry.tool.schema();
     t.set("name", entry.name())?;
-    t.set("schema", json_to_lua(lua, &entry.tool.schema())?)?;
+    t.set("schema", json_to_lua(lua, &schema)?)?;
     t.set("audiences", audiences_to_lua(lua, entry.tool.audience())?)?;
+    if let Some(reach) = entry.tool.reach() {
+        t.set("permission", permission_list(lua, reach.permission())?)?;
+    }
     if let Some(kind) = entry.tool.tool_kind() {
         t.set("kind", kind)?;
     }
+    let background_params = background_params(&schema, entry.tool.offered_schema(false));
+    if !background_params.is_empty() {
+        t.set("background_params", background_params)?;
+    }
     Ok(t)
+}
+
+/// The parameters `schema` has and `offered`, the schema a session without
+/// background moves gets, leaves out. A tool that such a session never sees
+/// has none, since the whole tool is the condition.
+fn background_params(schema: &Value, offered: Option<Value>) -> Vec<String> {
+    let properties = |schema: &Value| schema.get("properties").and_then(Value::as_object).cloned();
+    let (Some(all), Some(offered)) = (properties(schema), offered.as_ref().and_then(properties))
+    else {
+        return Vec::new();
+    };
+    all.keys()
+        .filter(|name| !offered.contains_key(*name))
+        .cloned()
+        .collect()
 }
 
 /// Async so wrapped fns can yield (e.g. bash restore highlights inline).
@@ -1500,34 +1626,47 @@ pub(crate) fn permission_keys() -> String {
 }
 
 /// Reads both keys together, so the pair enters the runtime whole and only
-/// when the plugin holds what the tool would expose.
+/// when the plugin holds what the tool would expose. `{}` needs no grant, the
+/// same as `capability = {}` on a slot.
 fn parse_tool_permission(
     lua: &Lua,
     spec: &Table,
     tool: &str,
     schema: &Value,
     permissions: &PluginPermissions,
-) -> LuaResult<Option<ToolPermission<PermissionScopeSpec>>> {
-    let declared = spec
-        .opt::<String>("permission")?
-        .map(|key| {
-            Permission::from_key(&key).ok_or_else(|| {
-                mlua::Error::runtime(format!(
-                    "register_tool: '{tool}' declares unknown permission '{key}' (valid: {})",
-                    permission_keys()
-                ))
-            })
-        })
-        .transpose()?;
+) -> LuaResult<Option<DeclaredReach<PermissionScopeSpec>>> {
     let scopes = spec.get::<LuaValue>("permission_scopes")?;
-
-    let permission = match declared {
-        Some(permission) => permission,
+    let permission = match spec.opt::<LuaValue>("permission")? {
         None if scopes.is_nil() => return Ok(None),
         None => {
             return Err(mlua::Error::runtime(format!(
                 "register_tool: '{tool}' has 'permission_scopes', so it must declare 'permission', the capability it exposes to the model. \
                  Add it next to 'permission_scopes' in the register_tool spec, one of: {}",
+                permission_keys()
+            )));
+        }
+        // `is_empty` looks at the hash part too, so `{ fs_read = true }` is
+        // refused instead of slipping through as free.
+        Some(LuaValue::Table(t)) if t.is_empty() => {
+            if !scopes.is_nil() {
+                return Err(mlua::Error::runtime(format!(
+                    "register_tool: '{tool}' {INERT_WITH_SCOPES_ERR}"
+                )));
+            }
+            return Ok(Some(DeclaredReach::Inert));
+        }
+        Some(LuaValue::String(key)) => {
+            let key = key.to_str()?;
+            Permission::from_key(&key).ok_or_else(|| {
+                mlua::Error::runtime(format!(
+                    "register_tool: '{tool}' declares unknown permission '{key}' (valid: {})",
+                    permission_keys()
+                ))
+            })?
+        }
+        Some(_) => {
+            return Err(mlua::Error::runtime(format!(
+                "register_tool: '{tool}' {PERMISSION_SHAPE_ERR} (valid: {})",
                 permission_keys()
             )));
         }
@@ -1538,6 +1677,7 @@ fn parse_tool_permission(
              Add `{permission} = true` under `[permissions]` in the {MANIFEST_FILE} next to the plugin file"
         )));
     }
+    require(lua, permissions, permission)?;
 
     let scopes = match scopes {
         LuaValue::Nil => None,
@@ -1553,7 +1693,10 @@ fn parse_tool_permission(
             ));
         }
     };
-    Ok(Some(ToolPermission { permission, scopes }))
+    Ok(Some(DeclaredReach::Capability(ToolPermission {
+        permission,
+        scopes,
+    })))
 }
 
 fn register_tool_from_lua(
@@ -1594,10 +1737,13 @@ fn register_tool_from_lua(
     }
     let mutable_path_field = require_schema_field(spec, "mutable_path", &schema_val)?;
     let permission = parse_tool_permission(lua, spec, &name, &schema_val, permissions)?;
+    if mutable_path_field.is_some() && matches!(permission, Some(DeclaredReach::Inert)) {
+        return Err(mlua::Error::runtime(format!(
+            "register_tool: '{name}' {INERT_WITH_MUTABLE_PATH_ERR}"
+        )));
+    }
     if mutable_path_field.is_none()
-        && permission
-            .as_ref()
-            .is_some_and(|p| p.permission == Permission::FsWrite)
+        && matches!(&permission, Some(DeclaredReach::Capability(p)) if p.permission == Permission::FsWrite)
     {
         return Err(mlua::Error::runtime(format!(
             "register_tool: '{name}' declares permission 'fs_write' but no 'mutable_path', \
@@ -1615,6 +1761,7 @@ fn register_tool_from_lua(
         .ok()
         .map(|s| Arc::from(s.as_str()));
     let audience = parse_audience(audiences, ToolAudience::default())?;
+    let background_only = BackgroundOnly::from_spec(spec, &schema_val)?;
     let timeout = parse_timeout(spec)?;
     let start_annotation = parse_start_annotation(spec, &schema_val)?;
     let handler_key: RegistryKey = lua.create_registry_value(handler)?;
@@ -1643,20 +1790,23 @@ fn register_tool_from_lua(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(PendingTool {
-            name,
-            description,
-            schema: param_schema,
-            audience,
-            kind,
+            meta: ToolMeta {
+                name,
+                description,
+                schema: param_schema,
+                audience,
+                kind,
+                mutable_path_field,
+                timeout,
+                start_annotation,
+                examples,
+                background_only,
+            },
             handler_key,
             header_key,
             restore_key,
             start_key,
             permission,
-            mutable_path_field,
-            timeout,
-            start_annotation,
-            examples,
             describe_key,
         });
 
@@ -1763,9 +1913,53 @@ pub(crate) struct ToolCallReply {
     /// return. It becomes `ToolOutput::Image` with `llm_output` as caption.
     pub image: Option<ImageSource>,
     pub state: Option<Value>,
+    /// Set when `result` is the receipt of a call that moved to the
+    /// background.
+    pub moved: Option<MovedCall>,
 }
 
 impl ToolCallReply {
+    pub(crate) fn into_exec_result(self) -> ToolExecResult {
+        let Self {
+            result,
+            format,
+            annotation,
+            written_path,
+            diff,
+            image,
+            state,
+            moved,
+            ..
+        } = self;
+        let output = result.map(|s| {
+            if let Some(source) = image {
+                ToolOutput::Image { source, text: s }
+            } else if let Some(diff) = diff {
+                ToolOutput::Diff {
+                    summary: s,
+                    path: diff.path,
+                    before: diff.before,
+                    after: diff.after,
+                }
+            } else {
+                let inner = TextOutput {
+                    state,
+                    ..TextOutput::from(s)
+                };
+                match format {
+                    LuaOutputFormat::Markdown => ToolOutput::Markdown(inner),
+                    LuaOutputFormat::Plain => ToolOutput::Plain(inner),
+                }
+            }
+        });
+        ToolExecResult {
+            output,
+            annotation,
+            written_path,
+            moved,
+        }
+    }
+
     pub fn from_lua_value(lua: &Lua, val: &LuaValue) -> Self {
         let mut result = coerce_tool_result(val);
         let LuaValue::Table(t) = val else {
@@ -1810,6 +2004,7 @@ impl ToolCallReply {
             diff,
             image,
             state,
+            moved: None,
         }
     }
 
@@ -1842,6 +2037,7 @@ impl ToolCallReply {
             diff: None,
             image: None,
             state: None,
+            moved: None,
         }
     }
 
@@ -1850,7 +2046,15 @@ impl ToolCallReply {
     }
 }
 
-fn extract_format(t: &mlua::Table) -> LuaOutputFormat {
+pub(crate) fn format_name(markdown: bool) -> &'static str {
+    if markdown {
+        LUA_FORMAT_MARKDOWN
+    } else {
+        LUA_FORMAT_PLAIN
+    }
+}
+
+pub(crate) fn extract_format(t: &mlua::Table) -> LuaOutputFormat {
     let Ok(LuaValue::String(s)) = t.get::<LuaValue>("format") else {
         return LuaOutputFormat::default();
     };
@@ -1906,11 +2110,11 @@ fn extract_image(t: &mlua::Table) -> Result<Option<ImageSource>, String> {
 
 pub(crate) fn coerce_tool_result(result: &LuaValue) -> ToolCallResult {
     match result {
-        LuaValue::String(s) => s.to_str().map(|s| s.to_owned()).map_err(|e| e.to_string()),
+        LuaValue::String(s) => Ok(s.to_string_lossy()),
         LuaValue::Table(t) => {
             let output = t.get::<LuaValue>("llm_output").ok().and_then(|v| {
                 if let LuaValue::String(s) = v {
-                    s.to_str().ok().map(|s| s.to_owned())
+                    Some(s.to_string_lossy())
                 } else {
                     None
                 }
@@ -1930,6 +2134,26 @@ pub(crate) fn coerce_tool_result(result: &LuaValue) -> ToolCallResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::test_support::{call_scope, moved_home};
+    use crate::runtime::wake_or_fail;
+    use tokio::task::yield_now;
+
+    const BACKGROUND_PARAM: &str = "background";
+
+    #[test_case::test_case(Some(serde_json::json!({ "properties": { "command": {} } })), &[BACKGROUND_PARAM] ; "a_hidden_param")]
+    #[test_case::test_case(Some(serde_json::json!({ "properties": { "command": {}, "background": {} } })), &[] ; "offered_everywhere")]
+    #[test_case::test_case(None, &[] ; "a_background_only_tool")]
+    fn background_params_are_those_offered_only_for_the_background(
+        offered: Option<Value>,
+        expected: &[&str],
+    ) {
+        let schema = serde_json::json!({ "properties": { "command": {}, "background": {} } });
+
+        assert_eq!(background_params(&schema, offered), expected);
+    }
+
+    const LEGACY_TEXT: &[u8] = b"caf\xe9";
+    const DISPLAY_TEXT: &str = "caf\u{fffd}";
 
     #[test_case::test_case("echo", true ; "simple_name")]
     #[test_case::test_case("tool123", true ; "trailing_digits")]
@@ -2060,34 +2284,39 @@ mod tests {
         .unwrap();
         let (tx, _rx) = flume::unbounded();
         LuaTool {
-            name: Arc::from("test_tool"),
-            description: "test".into(),
-            schema,
-            audience: ToolAudience::default(),
-            kind: None,
+            meta: ToolMeta {
+                name: Arc::from("test_tool"),
+                description: "test".into(),
+                schema,
+                audience: ToolAudience::default(),
+                kind: None,
+                mutable_path_field: None,
+                timeout: Some(Duration::from_secs(60)),
+                start_annotation: None,
+                examples: None,
+                background_only: BackgroundOnly::default(),
+            },
             tx,
             plugin: Arc::from("test"),
             has_header_fn: false,
-            permission: scopes.map(|scopes| ToolPermission {
-                permission: Permission::FsWrite,
-                scopes: Some(scopes),
+            permission: scopes.map(|scopes| {
+                DeclaredReach::Capability(ToolPermission {
+                    permission: Permission::FsWrite,
+                    scopes: Some(scopes),
+                })
             }),
-            mutable_path_field: None,
-            timeout: Some(Duration::from_secs(60)),
-            start_annotation: None,
             has_start_fn: false,
-            examples: None,
             has_describe_fn: false,
         }
     }
 
-    #[test]
-    fn permission_scope_extracted_at_parse_time() {
+    #[tokio::test]
+    async fn permission_scope_extracted_at_parse_time() {
         let tool = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from("url"))));
         let inv = tool
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
-        let scopes = smol::block_on(inv.permission_scopes());
+        let scopes = inv.permission_scopes().await;
         assert_eq!(
             scopes.unwrap().scopes,
             vec!["https://example.com".to_string()]
@@ -2096,29 +2325,44 @@ mod tests {
 
     #[test_case::test_case("format" ; "absent_field")]
     #[test_case::test_case("count" ; "non_string_field")]
-    fn permission_scope_field_invalid_forces_prompt(field: &str) {
+    #[tokio::test]
+    async fn permission_scope_field_invalid_forces_prompt(field: &str) {
         let input = serde_json::json!({"url": "https://example.com", "count": 42});
         let inv = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from(field))))
             .parse(&input)
             .unwrap();
-        let scopes = smol::block_on(inv.permission_scopes()).expect("should fail closed");
+        let scopes = inv.permission_scopes().await.expect("should fail closed");
         assert!(scopes.force_prompt);
         assert_eq!(scopes.scopes, vec![input.to_string()]);
     }
 
-    #[test]
-    fn permission_scope_none_when_unconfigured() {
+    #[tokio::test]
+    async fn permission_scope_none_when_unconfigured() {
         let unconfigured = make_lua_tool(None)
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
-        assert!(smol::block_on(unconfigured.permission_scopes()).is_none());
+        assert!(unconfigured.permission_scopes().await.is_none());
+    }
+
+    #[test_case::test_case(b"hello", "hello" ; "utf8")]
+    #[test_case::test_case(LEGACY_TEXT, DISPLAY_TEXT ; "non_utf8")]
+    fn coerce_string_returns_ok(input: &[u8], expected: &str) {
+        let lua = Lua::new();
+        let val = LuaValue::String(lua.create_string(input).unwrap());
+        assert_eq!(coerce_tool_result(&val).as_deref(), Ok(expected));
     }
 
     #[test]
-    fn coerce_string_returns_ok() {
+    fn coerce_table_decodes_invalid_utf8() {
         let lua = Lua::new();
-        let val = LuaValue::String(lua.create_string("hello").unwrap());
-        assert_eq!(coerce_tool_result(&val), Ok("hello".to_string()));
+        let result = lua.create_table().unwrap();
+        result
+            .set("llm_output", lua.create_string(LEGACY_TEXT).unwrap())
+            .unwrap();
+        assert_eq!(
+            coerce_tool_result(&LuaValue::Table(result)).as_deref(),
+            Ok(DISPLAY_TEXT)
+        );
     }
 
     #[test]
@@ -2164,8 +2408,8 @@ mod tests {
         assert_eq!(extract_format(&t), LuaOutputFormat::Plain);
     }
 
-    #[test]
-    fn needs_compute_fallback_on_failure() {
+    #[tokio::test]
+    async fn needs_compute_fallback_on_failure() {
         // Closed channel → fallback to force_prompt
         let (tx, rx) = flume::bounded(0);
         drop(rx);
@@ -2181,7 +2425,7 @@ mod tests {
             start_annotation: None,
             has_start_fn: false,
         };
-        let scopes = smol::block_on(inv.permission_scopes()).expect("should fallback");
+        let scopes = inv.permission_scopes().await.expect("should fallback");
         assert!(scopes.force_prompt);
         assert!(!scopes.scopes.is_empty());
 
@@ -2204,12 +2448,12 @@ mod tests {
                 let _ = reply.send(None);
             }
         });
-        let scopes2 = smol::block_on(inv2.permission_scopes()).expect("should fallback");
+        let scopes2 = inv2.permission_scopes().await.expect("should fallback");
         assert!(scopes2.force_prompt);
     }
 
-    #[test]
-    fn needs_compute_returns_callback_result() {
+    #[tokio::test]
+    async fn needs_compute_returns_callback_result() {
         let (tx, rx) = flume::bounded(1);
         let inv = LuaToolInvocation {
             tool: Arc::from("bash"),
@@ -2231,7 +2475,7 @@ mod tests {
                 }));
             }
         });
-        let result = smol::block_on(inv.permission_scopes());
+        let result = inv.permission_scopes().await;
         let scopes = result.unwrap();
         assert_eq!(scopes.scopes, vec!["cargo", "test"]);
         assert!(!scopes.force_prompt);
@@ -2405,13 +2649,42 @@ mod tests {
         assert_eq!(inv.start_annotation(), expected.map(String::from));
     }
 
-    #[test]
-    fn start_without_tool_use_id_is_noop() {
+    #[tokio::test]
+    async fn start_without_tool_use_id_is_noop() {
         let inv = LuaToolInvocation {
             has_start_fn: true,
             ..invocation(serde_json::json!({"code": "x"}))
         };
         let ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
-        smol::block_on(inv.start(&ctx));
+        inv.start(&ctx).await;
+    }
+
+    /// Once the timeout ended the model call, a move landing late finds
+    /// nothing to move, so the two never both answer it.
+    #[test_case::test_case(true ; "own_call")]
+    #[test_case::test_case(false ; "nested_call")]
+    #[tokio::test]
+    async fn the_backstop_fires_for_a_call_still_in_the_foreground(own_call: bool) {
+        let (call, _run, _task) = call_scope(false);
+        wake_or_fail(backstop(Duration::ZERO, Some(&*call), own_call)).await;
+        assert_eq!(call.cancel().is_cancelled(), own_call);
+        assert_eq!(call.move_to(moved_home()).is_err(), own_call);
+    }
+
+    /// A bash nested in a moved batch would otherwise die at its own timeout.
+    #[test_case::test_case(true ; "own_call")]
+    #[test_case::test_case(false ; "nested_call")]
+    #[tokio::test]
+    async fn the_backstop_never_fires_once_the_call_moved(own_call: bool) {
+        let (call, _run, _task) = call_scope(true);
+        let fired = wake_or_fail(async {
+            tokio::select! {
+                biased;
+                () = backstop(Duration::ZERO, Some(&*call), own_call) => true,
+                () = yield_now() => false,
+            }
+        })
+        .await;
+        assert!(!fired);
     }
 }

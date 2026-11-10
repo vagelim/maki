@@ -2,18 +2,20 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use maki_config::ToolKey;
+use maki_config::project::TrustState;
 
 use crate::components::Overlay;
-use crate::components::form::render_form;
+use crate::components::form::{FORM_WRAP, render_form};
 use crate::components::hint_line;
 use crate::components::is_ctrl;
+use crate::components::{Caret, field_line, painted_caret};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
@@ -46,6 +48,8 @@ const UNTRUSTED_NOTICE: &str = "folder not trusted, project answers last for thi
 /// Nothing is written into a folder the user declined, so the answer that
 /// survives a restart is the global one and the prompt has to name it.
 const UNTRUSTED_DURABLE_ANSWER: &str = "use D to save a deny that outlives this session";
+const TRUST_TO_SAVE_NOTICE: &str =
+    "/trust saves later project answers here, this folder has no .maki files to load";
 
 const CONFIRM_ALLOW_PROJECT_HINTS: &[(&str, &str)] = &[
     ("Enter / y", "Confirm allow-always (project)"),
@@ -120,13 +124,33 @@ pub(crate) enum PromptState {
     DenyEditing,
 }
 
+/// Where a project answer lands, which decides what the rows promise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectAnswers {
+    Saved,
+    /// Untrusted, and `/trust` would load nothing. Only here may the prompt
+    /// suggest it, because anywhere else that yes runs the repository's code.
+    SessionUntilTrusted,
+    SessionOnly,
+}
+
+impl ProjectAnswers {
+    pub fn new(project_trusted: bool, trust: &TrustState) -> Self {
+        match (project_trusted, trust) {
+            (true, _) => Self::Saved,
+            (false, TrustState::Vacant(_)) => Self::SessionUntilTrusted,
+            (false, _) => Self::SessionOnly,
+        }
+    }
+}
+
 struct Request {
     id: String,
     tool: ToolKey,
     scopes: Vec<String>,
     subagent_id: Option<String>,
     allow_scopes: Vec<String>,
-    project_trusted: bool,
+    project_answers: ProjectAnswers,
     /// Set when a plugin escalated the call, so the user sees why they are
     /// asked about a call their rules might have let through.
     reason: Option<String>,
@@ -141,6 +165,12 @@ pub struct AnsweredRequest {
     pub answer: PermissionAnswer,
 }
 
+/// Where the deny field's caret sits in the prompt's lines, before wrapping.
+struct FieldCaret {
+    row: usize,
+    caret: Caret,
+}
+
 /// Every request parks a tool call until it is answered, so asks that arrive
 /// while one is on screen queue up behind it instead of replacing it.
 pub struct PermissionPrompt {
@@ -152,6 +182,10 @@ pub struct PermissionPrompt {
 }
 
 impl Overlay for PermissionPrompt {
+    fn is_prompting(&self) -> bool {
+        self.is_open()
+    }
+
     fn is_open(&self) -> bool {
         !self.queue.is_empty()
     }
@@ -160,8 +194,9 @@ impl Overlay for PermissionPrompt {
         false
     }
 
-    /// Only reached when the run those asks belonged to is gone (cancel,
-    /// session switch), which is what unparks their tool calls anyway.
+    /// Only reached by a cancel or a session reset, and the prompt takes every
+    /// key while it holds an ask, so neither runs over one: an ask from a task
+    /// that outlives them would wait on an answer that never comes.
     fn close(&mut self) {
         self.queue.clear();
         self.reset_entry();
@@ -183,7 +218,7 @@ impl PermissionPrompt {
         tool: ToolKey,
         scopes: Vec<String>,
         subagent_id: Option<String>,
-        project_trusted: bool,
+        project_answers: ProjectAnswers,
         reason: Option<String>,
     ) {
         let allow_scopes = generalized_scopes(&tool, &scopes);
@@ -198,7 +233,7 @@ impl PermissionPrompt {
             scopes,
             subagent_id,
             allow_scopes,
-            project_trusted,
+            project_answers,
             reason,
         });
     }
@@ -216,6 +251,10 @@ impl PermissionPrompt {
             self.reset_entry();
         }
         self.queue.retain(|request| !owns(request));
+    }
+
+    pub(crate) fn is_asking(&self, id: &str) -> bool {
+        self.queue.iter().any(|request| request.id == id)
     }
 
     pub(crate) fn tool(&self) -> Option<&ToolKey> {
@@ -315,26 +354,30 @@ impl PermissionPrompt {
         }
     }
 
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        if !self.is_open() || self.state != PromptState::DenyEditing {
-            return false;
+    /// Only the deny editor has a place for {text}, anywhere else it is
+    /// dropped.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.state == PromptState::DenyEditing {
+            self.buffer.insert_text(text);
         }
-        self.buffer.insert_text(text);
-        true
     }
 
     fn build_lines(&self) -> Vec<Line<'static>> {
+        self.build_lines_with_caret().0
+    }
+
+    fn build_lines_with_caret(&self) -> (Vec<Line<'static>>, Option<FieldCaret>) {
         let Some(Request {
             tool,
             scopes,
             subagent_id,
             allow_scopes,
-            project_trusted,
+            project_answers,
             reason,
             ..
         }) = self.queue.front()
         else {
-            return vec![];
+            return (vec![], None);
         };
         let (state, buffer) = (&self.state, &self.buffer);
         let t = theme::current();
@@ -383,45 +426,45 @@ impl PermissionPrompt {
             }
         }
 
+        let mut field = None;
         if *state == PromptState::DenyEditing {
-            let text = buffer.value();
-            let (display_text, cursor_pos) = if text.is_empty() {
-                (DEFAULT_DENY_GUIDANCE, 0)
+            let (text, cursor_byte, tail_style) = if buffer.value().is_empty() {
+                (DEFAULT_DENY_GUIDANCE, 0, t.tool_dim)
             } else {
-                (text.as_str(), TextBuffer::char_to_byte(&text, buffer.x()))
+                (buffer.value(), buffer.cursor_byte(), Style::default())
             };
-            let (before, after) = display_text.split_at(cursor_pos);
-            let mut chars = after.chars();
-            let cursor_ch = chars.next().unwrap_or(' ');
-            let rest: String = chars.collect();
-
-            let mut spans = vec![Span::raw("  "), Span::styled("guide ", label_style)];
-            if text.is_empty() {
-                spans.push(Span::styled(cursor_ch.to_string(), Style::new().reversed()));
-                spans.push(Span::styled(rest, t.tool_dim));
-            } else {
-                spans.push(Span::raw(before.to_string()));
-                spans.push(Span::styled(cursor_ch.to_string(), Style::new().reversed()));
-                if !rest.is_empty() {
-                    spans.push(Span::raw(rest));
-                }
-            }
-            lines.push(Line::from(spans));
+            let prefix = vec![Span::raw("  "), Span::styled("guide ", label_style)];
+            let (line, caret) = field_line(
+                prefix,
+                text,
+                cursor_byte,
+                Style::new().reversed(),
+                tail_style,
+            );
+            field = Some(FieldCaret {
+                row: lines.len(),
+                caret,
+            });
+            lines.push(line);
         }
 
-        if !*project_trusted {
-            for notice in [UNTRUSTED_NOTICE, UNTRUSTED_DURABLE_ANSWER] {
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(notice, t.tool_dim),
-                ]));
-            }
+        let saved = *project_answers == ProjectAnswers::Saved;
+        let notices: &[&'static str] = match project_answers {
+            ProjectAnswers::Saved => &[],
+            ProjectAnswers::SessionUntilTrusted => &[UNTRUSTED_NOTICE, TRUST_TO_SAVE_NOTICE],
+            ProjectAnswers::SessionOnly => &[UNTRUSTED_NOTICE, UNTRUSTED_DURABLE_ANSWER],
+        };
+        for &notice in notices {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(notice, t.tool_dim),
+            ]));
         }
 
         lines.push(Line::raw(""));
         match *state {
             PromptState::ConfirmAllowAlwaysProject => {
-                lines.push(hint_line(if *project_trusted {
+                lines.push(hint_line(if saved {
                     CONFIRM_ALLOW_PROJECT_HINTS
                 } else {
                     CONFIRM_ALLOW_PROJECT_SESSION_HINTS
@@ -434,7 +477,7 @@ impl PermissionPrompt {
                 lines.push(hint_line(CONFIRM_SESSION_HINTS));
             }
             PromptState::ConfirmDenyAlwaysProject => {
-                lines.push(hint_line(if *project_trusted {
+                lines.push(hint_line(if saved {
                     CONFIRM_DENY_PROJECT_HINTS
                 } else {
                     CONFIRM_DENY_PROJECT_SESSION_HINTS
@@ -447,7 +490,7 @@ impl PermissionPrompt {
                 lines.push(hint_line(DENY_GUIDANCE_HINTS));
             }
             PromptState::Normal => {
-                let rows: &[&[(&str, &str)]] = if *project_trusted {
+                let rows: &[&[(&str, &str)]] = if saved {
                     &[HINT_ALLOW_ROW, HINT_DENY_ROW]
                 } else {
                     &[HINT_ALLOW_ROW_UNTRUSTED, HINT_DENY_ROW_UNTRUSTED]
@@ -456,50 +499,67 @@ impl PermissionPrompt {
             }
         }
         lines.push(Line::raw(""));
-        lines
+        (lines, field)
     }
 
-    pub fn view(&self, frame: &mut Frame, area: Rect) {
+    /// Returns the cell the deny field painted its caret in. The row comes
+    /// from how far the lines above it wrap, and the cell is reported only if
+    /// the frame really holds the caret there.
+    pub fn view(&self, frame: &mut Frame, area: Rect) -> Option<Position> {
         if !self.is_open() {
-            return;
+            return None;
         }
-        let lines = self.build_lines();
+        let (lines, field) = self.build_lines_with_caret();
+        let lines_above = field
+            .as_ref()
+            .map(|field| lines[..field.row].to_vec())
+            .unwrap_or_default();
         let t = theme::current();
-        render_form(&t, " Permission Required ", frame, area, lines, (0, 0));
+        let inner = render_form(&t, " Permission Required ", frame, area, lines, (0, 0));
+        let field = field?;
+        let rows_above = Paragraph::new(lines_above)
+            .wrap(FORM_WRAP)
+            .line_count(inner.width);
+        painted_caret(frame.buffer_mut(), inner, &field.caret, rows_above)
     }
 
     pub fn height(&self, width: u16) -> u16 {
         let inner_width = width.saturating_sub(2);
         let lines = self.build_lines();
-        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let para = Paragraph::new(lines).wrap(FORM_WRAP);
         para.line_count(inner_width) as u16 + 2
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use maki_agent::permissions::PermissionAnswer;
     use maki_config::ToolKey;
+    use maki_config::project::{TrustQuestion, TrustState};
+    use maki_storage::trusted_folders::CanonicalFolder;
     use test_case::test_case;
 
     use super::{
         CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
         CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, Overlay, PermissionPrompt,
-        PromptState, QUEUED_NOTICE, UNTRUSTED_DURABLE_ANSWER, UNTRUSTED_NOTICE,
+        ProjectAnswers, PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
+        UNTRUSTED_NOTICE,
     };
 
     const MAIN_ID: &str = "id";
     const SUB_ID: &str = "id-2";
     const SUB_AGENT: &str = "sub-2";
 
-    fn open_trusted(prompt: &mut PermissionPrompt, project_trusted: bool) {
+    fn open_with(prompt: &mut PermissionPrompt, project_answers: ProjectAnswers) {
         prompt.push(
             MAIN_ID.into(),
             ToolKey::native("bash"),
             vec!["execute".into()],
             None,
-            project_trusted,
+            project_answers,
             None,
         );
     }
@@ -510,7 +570,7 @@ mod tests {
             ToolKey::native("read"),
             vec!["/tmp/x".into()],
             Some(SUB_AGENT.into()),
-            true,
+            ProjectAnswers::Saved,
             None,
         );
     }
@@ -522,7 +582,7 @@ mod tests {
 
     fn open_prompt() -> PermissionPrompt {
         let mut prompt = PermissionPrompt::new();
-        open_trusted(&mut prompt, true);
+        open_with(&mut prompt, ProjectAnswers::Saved);
         prompt
     }
 
@@ -593,18 +653,26 @@ mod tests {
     }
 
     #[test]
-    fn handle_paste_requires_editing_mode() {
+    fn handle_paste_lands_only_in_the_deny_editor() {
         let mut prompt = open_prompt();
-        assert!(!prompt.handle_paste("ignored"));
+        prompt.handle_paste("dropped");
+        assert_eq!(prompt.buffer.value(), "");
         prompt.handle_key(key(KeyCode::Char('n')));
-        assert!(prompt.handle_paste("accepted"));
+        prompt.handle_paste("accepted");
         assert_eq!(prompt.buffer.value(), "accepted");
     }
 
     #[test]
     fn wildcard_tool_key_opens() {
         let mut prompt = PermissionPrompt::new();
-        prompt.push(MAIN_ID.into(), ToolKey::Wildcard, vec![], None, true, None);
+        prompt.push(
+            MAIN_ID.into(),
+            ToolKey::Wildcard,
+            vec![],
+            None,
+            ProjectAnswers::Saved,
+            None,
+        );
         assert!(prompt.is_open());
     }
 
@@ -646,7 +714,7 @@ mod tests {
     fn a_cancelled_subagent_takes_its_request_with_it() {
         let mut prompt = PermissionPrompt::new();
         push_subagent_ask(&mut prompt);
-        open_trusted(&mut prompt, true);
+        open_with(&mut prompt, ProjectAnswers::Saved);
         prompt.handle_key(key(KeyCode::Char('n')));
 
         prompt.drop_subagent(SUB_AGENT);
@@ -661,18 +729,18 @@ mod tests {
     /// The always-answers are scoped to the project, and the hint has to say so
     /// before the user commits to one. In an untrusted folder the answer only
     /// holds for the session, and the hint says that instead.
-    #[test_case(KeyCode::Char('a'), true, PromptState::ConfirmAllowAlwaysProject, CONFIRM_ALLOW_PROJECT_HINTS ; "allow_always")]
-    #[test_case(KeyCode::Char('d'), true, PromptState::ConfirmDenyAlwaysProject, CONFIRM_DENY_PROJECT_HINTS ; "deny_always")]
-    #[test_case(KeyCode::Char('a'), false, PromptState::ConfirmAllowAlwaysProject, CONFIRM_ALLOW_PROJECT_SESSION_HINTS ; "allow_always_untrusted")]
-    #[test_case(KeyCode::Char('d'), false, PromptState::ConfirmDenyAlwaysProject, CONFIRM_DENY_PROJECT_SESSION_HINTS ; "deny_always_untrusted")]
+    #[test_case(KeyCode::Char('a'), ProjectAnswers::Saved, PromptState::ConfirmAllowAlwaysProject, CONFIRM_ALLOW_PROJECT_HINTS ; "allow_always")]
+    #[test_case(KeyCode::Char('d'), ProjectAnswers::Saved, PromptState::ConfirmDenyAlwaysProject, CONFIRM_DENY_PROJECT_HINTS ; "deny_always")]
+    #[test_case(KeyCode::Char('a'), ProjectAnswers::SessionOnly, PromptState::ConfirmAllowAlwaysProject, CONFIRM_ALLOW_PROJECT_SESSION_HINTS ; "allow_always_untrusted")]
+    #[test_case(KeyCode::Char('d'), ProjectAnswers::SessionOnly, PromptState::ConfirmDenyAlwaysProject, CONFIRM_DENY_PROJECT_SESSION_HINTS ; "deny_always_untrusted")]
     fn project_answers_confirm_before_they_apply(
         code: KeyCode,
-        project_trusted: bool,
+        project_answers: ProjectAnswers,
         expected: PromptState,
         hints: &[(&str, &str)],
     ) {
         let mut prompt = PermissionPrompt::new();
-        open_trusted(&mut prompt, project_trusted);
+        open_with(&mut prompt, project_answers);
 
         assert_eq!(answer(&mut prompt, key(code)), None);
 
@@ -682,26 +750,50 @@ mod tests {
     }
 
     /// The project answers stay on the screen in an untrusted folder, so the
-    /// prompt has to explain how long they last and where a lasting deny goes
-    /// instead.
-    #[test_case(true, false ; "trusted_folder_says_nothing")]
-    #[test_case(false, true ; "untrusted_folder_warns")]
-    fn untrusted_folder_notice_follows_trust(project_trusted: bool, warned: bool) {
+    /// prompt has to say how long they last and what would make them stick.
+    #[test_case(ProjectAnswers::Saved, &[] ; "trusted_folder_says_nothing")]
+    #[test_case(ProjectAnswers::SessionOnly, &[UNTRUSTED_NOTICE, UNTRUSTED_DURABLE_ANSWER] ; "untrusted_folder_warns")]
+    #[test_case(ProjectAnswers::SessionUntilTrusted, &[UNTRUSTED_NOTICE, TRUST_TO_SAVE_NOTICE] ; "vacant_folder_points_at_trust")]
+    fn untrusted_folder_notice_follows_trust(project_answers: ProjectAnswers, expected: &[&str]) {
         let mut prompt = PermissionPrompt::new();
-        open_trusted(&mut prompt, project_trusted);
+        open_with(&mut prompt, project_answers);
 
         let text = rendered(&prompt);
-        assert_eq!(text.contains(UNTRUSTED_NOTICE), warned, "rendered: {text}");
-        assert_eq!(
-            text.contains(UNTRUSTED_DURABLE_ANSWER),
-            warned,
-            "rendered: {text}"
-        );
+        for notice in [
+            UNTRUSTED_NOTICE,
+            UNTRUSTED_DURABLE_ANSWER,
+            TRUST_TO_SAVE_NOTICE,
+        ] {
+            assert_eq!(
+                text.contains(notice),
+                expected.contains(&notice),
+                "{notice:?} in: {text}"
+            );
+        }
         assert_eq!(
             answer(&mut prompt, key(KeyCode::Char('a'))),
             None,
             "the project answer stays available either way"
         );
+    }
+
+    /// Only a folder with nothing to load may point at `/trust`. Anywhere else
+    /// that yes runs repository code the card already asked about, a declined
+    /// folder included.
+    #[test_case(true, |_| TrustState::Inert, ProjectAnswers::Saved ; "trusted_project_saves")]
+    #[test_case(false, TrustState::Vacant, ProjectAnswers::SessionUntilTrusted ; "vacant_points_at_trust")]
+    #[test_case(false, TrustState::Unanswered, ProjectAnswers::SessionOnly ; "unanswered")]
+    #[test_case(false, TrustState::Declined, ProjectAnswers::SessionOnly ; "declined")]
+    #[test_case(false, |_| TrustState::Inert, ProjectAnswers::SessionOnly ; "inert")]
+    fn project_answers_follow_trust(
+        project_trusted: bool,
+        trust: fn(TrustQuestion) -> TrustState,
+        expected: ProjectAnswers,
+    ) {
+        let folder = CanonicalFolder::resolve(&env::temp_dir()).unwrap();
+        let trust = trust(TrustQuestion::for_folder(&folder));
+
+        assert_eq!(ProjectAnswers::new(project_trusted, &trust), expected);
     }
 
     const ASK_REASON: &str = "plugin wants a human to look";
@@ -716,7 +808,7 @@ mod tests {
             ToolKey::native("bash"),
             vec!["execute".into()],
             None,
-            true,
+            ProjectAnswers::Saved,
             reason.map(str::to_owned),
         );
 

@@ -2,19 +2,37 @@
 //! A broken restore silently falls back to raw LLM output, so we assert
 //! things only the real views produce (gutters, command headers, truncation).
 
+use std::env::current_dir;
+use std::path::Path;
 use std::sync::Arc;
 
-use maki_agent::AgentEvent;
 use maki_agent::tools::ToolRegistry;
+use maki_agent::{AgentEvent, EventSender, SpanStyle};
 use maki_config::ToolOutputLines;
+use maki_highlight::highlight_code;
+use maki_lua::test_support::{fire_autocmd, runtime};
 use maki_lua::{PluginHost, RestoreReason, Split, UiAction};
-use maki_storage::id::SessionRef;
+use maki_providers::test_support::isolated_home;
+use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
+use test_case::test_case;
 
 const BASH_SRC: &str = include_str!("../../plugins/bash/init.lua");
 const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
+/// The bash restore cases all run `echo`, and their output `hi` does not contain it.
+const COMMAND_WORD: &str = "echo";
 const BATCH_SRC: &str = include_str!("../../plugins/batch/init.lua");
 const TODO_SRC: &str = include_str!("../../plugins/todo_write/init.lua");
+const READ_SRC: &str = include_str!("../../plugins/read/init.lua");
+/// Deeper than the 200 lines of context the read plugin highlights.
+const READ_PADDING_LINES: usize = 300;
+/// Kept short, so the context stays far below the highlighter's 16 KiB
+/// prefix cut, which `maki-highlight` tests on its own. Long lines made a
+/// loaded CI runner miss the 10 s restore deadline and lose the colors.
+const READ_PADDING_BYTES: usize = 8;
+const READ_COMMENT: &str = "/* comment";
+const READ_EXCERPT: &str = "let value = 1;";
+const READ_LANG: &str = "rust";
 
 /// Only the real ToolView emits this when collapsed.
 const EXPAND_HINT: &str = "click to expand";
@@ -135,23 +153,100 @@ fn run_restore(host: &PluginHost, item: maki_lua::RestoreItem) -> Restored {
     out
 }
 
-#[test]
-fn bash_restore_renders_real_view() {
+#[test_case::test_case("\n"; "lf")]
+#[test_case::test_case("\r\n"; "crlf")]
+fn read_restore_keeps_nearby_comment_colors_with_large_context(ending: &str) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let shallow = dir.path().join("shallow.rs");
+    let deep = dir.path().join("deep.rs");
+    let source = format!("{READ_COMMENT}{ending}{READ_EXCERPT}{ending}");
+    let padding = format!("// {}{ending}", "x".repeat(READ_PADDING_BYTES));
+    let deep_source = format!("{}{source}", padding.repeat(READ_PADDING_LINES));
+    std::fs::write(&shallow, &source).unwrap();
+    std::fs::write(&deep, &deep_source).unwrap();
+    // Restore tasks get 10s, and compiling rust regexes in a cold debug build can take longer.
+    highlight_code(READ_LANG, &deep_source, "");
+
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source("read", READ_SRC).unwrap();
+    let render = |path: &Path, offset: usize| {
+        let handle = host.event_handle();
+        let (tx, rx) = flume::unbounded();
+        handle.request_restore(
+            restore_item(
+                "read",
+                json!({ "path": path, "offset": offset, "limit": 1 }),
+                &format!("{offset}: {READ_EXCERPT}"),
+                None,
+                Vec::new(),
+            ),
+            EventSender::new(tx, 0),
+        );
+        handle.wait_restore_complete_for_test();
+        host.load_source("barrier", "").unwrap();
+        let snapshot = rx
+            .drain()
+            .filter_map(|env| match env.event {
+                AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot),
+                _ => None,
+            })
+            .last()
+            .expect("no restored read snapshot");
+        assert_eq!(snapshot.text(), format!("{offset} {READ_EXCERPT}"));
+        let spans = snapshot.lines[0].spans[1..].to_vec();
+        assert!(
+            spans
+                .iter()
+                .any(|span| matches!(span.style, SpanStyle::Inline(_)))
+        );
+        spans
+    };
+    assert_eq!(render(&deep, READ_PADDING_LINES + 2), render(&shallow, 2));
+}
+
+/// The body shows the highlighted command, so the title only carries what
+/// the model says the command does. A description that is blank or just the
+/// command says nothing. The directory of a leading `cd` stays, since the
+/// body leaves the `cd` out.
+#[test_case(Some("print hi"), "echo hi", "print hi" ; "described")]
+#[test_case(None, "echo hi", "" ; "undescribed")]
+#[test_case(Some("echo hi"), "echo hi", "" ; "described_by_its_command")]
+#[test_case(Some(" "), "echo hi", "" ; "blank_description")]
+#[test_case(None, "cd src && echo hi", "in src" ; "undescribed_past_a_cd")]
+#[test_case(Some("print hi"), "cd src && echo hi", "print hi in src" ; "described_past_a_cd")]
+#[test_case(Some("echo hi"), "cd src && echo hi", "in src" ; "described_by_its_command_past_a_cd")]
+fn bash_restore_titles_a_call_and_shows_its_command(
+    description: Option<&str>,
+    command: &str,
+    header: &str,
+) {
     let host = load_host();
     let r = restore(
         &host,
         "bash",
-        json!({ "command": "echo hi", "description": "print hi" }),
+        json!({ "command": command, "description": description }),
         "hi",
         None,
         Vec::new(),
     );
-    assert!(
-        r.body.contains("echo hi"),
-        "real view renders the command header; the fallback body is raw output only: {}",
-        r.body
+    assert_eq!(r.header, header);
+    assert!(r.body.contains(COMMAND_WORD), "{}", r.body);
+}
+
+/// The session's own directory tells the reader nothing.
+#[test]
+fn bash_title_leaves_out_the_session_directory() {
+    let cwd = current_dir().unwrap();
+    let host = load_host();
+    let r = restore(
+        &host,
+        "bash",
+        json!({ "command": "echo hi", "description": "print hi", "workdir": cwd }),
+        "hi",
+        None,
+        Vec::new(),
     );
-    assert!(r.header.contains("print hi"), "header: {}", r.header);
+    assert_eq!(r.header, "print hi");
 }
 
 /// Phase 1: children render through their own real views (grep gutter,
@@ -318,7 +413,7 @@ fn exec_live(host: &PluginHost, reg: &ToolRegistry, tool: &str, input: Value) ->
         .tool
         .parse(&input)
         .expect("parse failed");
-    let result = smol::block_on(async { inv.execute(&ctx).await });
+    let result = runtime().block_on(inv.execute(&ctx));
     host.load_source("live_barrier", "").unwrap();
     let mut body = String::new();
     for env in rx.drain() {
@@ -403,18 +498,59 @@ fn index_dir_renders_identically_live_and_restored() {
     );
 }
 
-/// Nothing else runs the real plugin's restore. It draws the call's list into
-/// the chat from its input alone, so a failed call renders the same.
-#[test]
-fn todo_write_restore_renders_the_list() {
+const READ_TOOL: &str = "read";
+const LIST_TOOL: &str = "list";
+const MISSING_PATH: &str = "/missing";
+const MISSING_PATH_ERROR: &str = "error: path not found: /missing";
+
+/// A failed read, index or list call publishes no body, so the host draws the
+/// error text. Restore has to do the same. Their own views follow a limit that
+/// is often 0, and that would hide the error. The header still comes from the
+/// tool, as it does live.
+#[test_case(READ_TOOL ; "read")]
+#[test_case(INDEX_TOOL ; "index")]
+#[test_case(LIST_TOOL ; "list")]
+fn failed_call_restores_without_a_body(tool: &str) {
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let mut item = restore_item(
+        tool,
+        json!({ "path": MISSING_PATH }),
+        MISSING_PATH_ERROR,
+        None,
+        Vec::new(),
+    );
+    item.is_error = true;
+    let r = run_restore(&host, item);
+    assert_eq!(r.body, "");
+    assert!(r.header.starts_with(MISSING_PATH), "header: {}", r.header);
+}
+
+/// The panel shows the live list, so a call's list stays folded under its
+/// header in the chat. Each recorded click on the row flips it, and restore
+/// replays them, so it builds the list from the input alone and a failed call
+/// renders the same.
+#[test_case(Vec::new() => false ; "folded_by_default")]
+#[test_case(vec![0] => true ; "click_unfolds")]
+#[test_case(vec![0, 1] => false ; "second_click_folds")]
+fn todo_write_restore_shows_the_list_once_clicked(clicks: Vec<usize>) -> bool {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(TODO_TOOL, TODO_SRC).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
-    let item = in_subagent_load(restore_item(TODO_TOOL, input, "", None, Vec::new()));
+    let item = in_subagent_load(restore_item(TODO_TOOL, input, "", None, clicks));
 
-    let r = run_restore(&host, item);
+    run_restore(&host, item).body.contains(TODO_ITEM)
+}
 
-    assert!(r.body.contains(TODO_ITEM), "list missing: {}", r.body);
+#[test]
+fn todo_write_live_call_starts_folded() {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
+
+    let live = exec_live(&host, &reg, TODO_TOOL, input);
+
+    assert!(!live.body.contains(TODO_ITEM), "list shown: {}", live.body);
 }
 
 /// A session load replays a transcript, so its restores run with the panel
@@ -433,7 +569,8 @@ fn todo_load_restore_leaves_the_panel_closed() {
     // Focus what a restore-time store would have written: the calling chat's
     // own ids.
     let sid = session_ref().id().to_string();
-    host.event_handle().fire_autocmd(
+    fire_autocmd(
+        &host.event_handle(),
         "TaskFocusChanged",
         json!({ "session_id": sid, "id": SUBAGENT_TASK_ID }),
     );
@@ -447,7 +584,9 @@ fn todo_load_restore_leaves_the_panel_closed() {
 
 #[test]
 fn todo_editor_updates_shared_list_and_rejects_stale_changes() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let _home = isolated_home();
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source(TODO_TOOL, TODO_SRC).unwrap();
     host.load_source(
         "todo_editor_test",
@@ -478,9 +617,25 @@ local invalid = event("TodoUpdate", {
   items = { { content = "bad", status = "invalid" } },
 })
 assert(invalid.error)
+event("TurnEnd", { session_id = sid })
+assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "user edit",
+  "turn end must preserve a user edit")
 "#,
     )
     .unwrap();
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.session_id = Some(session_ref());
+    let input = json!({ "todos": [{ "content": "agent edit", "status": "completed" }] });
+    let result = runtime().block_on(
+        reg.get(TODO_TOOL)
+            .unwrap()
+            .tool
+            .parse(&input)
+            .unwrap()
+            .execute(&ctx),
+    );
+    result.output.expect("agent todo update failed");
+
     host.load_source(
         "todo_after_agent_update",
         r#"
@@ -490,15 +645,12 @@ local function event(name, data)
   return data
 end
 local current = event("TodoRead", { session_id = sid, task_id = task })
-assert(current.items[1].content == "user edit")
-event("TurnEnd", { session_id = sid })
-assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "user edit",
-  "turn end must not hide the shared list after a user edit")
-local agent = event("TodoUpdate", {
-  session_id = sid, task_id = task, revision = current.revision,
-  items = { { content = "agent edit", status = "completed" } },
+assert(current.items[1].content == "agent edit" and current.revision == 2)
+local stale = event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = 1,
+  items = { { content = "stale editor", status = "pending" } },
 })
-assert(not agent.error)
+assert(stale.error, "an agent write must invalidate the open editor")
 event("TurnEnd", { session_id = sid })
 assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "agent edit",
   "turn end must preserve the main todo list")
@@ -508,11 +660,50 @@ event("TodoUpdate", {
 })
 event("TurnEnd", { session_id = sid })
 assert(#event("TodoRead", { session_id = sid, task_id = "subagent" }).items == 0)
+event("SessionReset", { session_id = sid })
+local reset = event("TodoRead", { session_id = sid, task_id = task })
+assert(#reset.items == 0 and reset.revision == 0)
+event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = 0,
+  items = { { content = "new session list", status = "pending" } },
+})
 event("SessionEnd", { session_id = sid })
 assert(#event("TodoRead", { session_id = sid, task_id = task }).items == 0)
 "#,
     )
     .unwrap();
+}
+
+/// Each tab gets a panel of its own. The plugin used to share one window, and
+/// it stayed in the tab it first opened in, so every other tab's list was
+/// drawn there, out of sight.
+#[test]
+fn todo_panel_opens_in_the_tab_of_each_writing_session() {
+    let _home = isolated_home();
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    let sessions = [MakiId::generate(), MakiId::generate()];
+    let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
+    let tool = &reg.get(TODO_TOOL).unwrap().tool;
+
+    for session in sessions {
+        let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+        ctx.session_id = Some(SessionRef::from_id(session));
+        runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
+    }
+
+    let owners: Vec<_> = host
+        .ui_action_rx()
+        .drain()
+        .filter_map(|action| match action {
+            UiAction::OpenWin {
+                session, config, ..
+            } if config.split == Split::Panel => Some(session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(owners, sessions.map(Some));
 }
 
 const WHICH_TASK_SRC: &str = r#"

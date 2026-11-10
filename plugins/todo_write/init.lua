@@ -1,14 +1,20 @@
-local MAIN_TASK = "main"
+local ToolView = require("maki.tool_view")
 
--- `todos[session_id][task_id]`: a subagent shares its session id with the
--- parent, only the task id tells them apart.
-local todos = {}
--- Sessions where Ctrl+T hid the panel; forgotten when the turn ends.
-local hidden = {}
--- Nothing is focused until the first TaskFocusChanged.
-local focused = { session = "", task = MAIN_TASK }
-local buf, win
-local revisions = {}
+local MAIN_TASK = "main"
+-- The panel already shows the live list, so the chat keeps each call folded to
+-- its header until clicked.
+local BODY_VIEW = { max_lines = 0, keep = "head" }
+
+-- `sessions[session_id]`, one per session that wrote todos or took focus:
+--   lists[task_id]  the latest list of each task. A subagent shares its
+--                   session id with the parent, only the task id tells them apart
+--   task            the task whose chat the session's tab shows
+--   hidden          Ctrl+T hid the panel, until the turn ends
+--   buf, win        the session's own panel, which lives in its tab
+local sessions = {}
+-- The session on screen, the one Ctrl+T acts on. It stays nil until the
+-- first TaskFocusChanged.
+local focused_session
 
 local STATUS_MARKERS = {
   completed = { "[✓]", "todo_completed" },
@@ -25,8 +31,13 @@ local DESCRIPTION = [[Create or update a structured todo list to track tasks.
 - Use ONLY for multi-step work (3+ steps).
 - Skip for trivial tasks.]]
 
-local function items_of(sid, task)
-  return todos[sid] and todos[sid][task] or {}
+local function state_of(sid)
+  sessions[sid] = sessions[sid] or { lists = {}, revisions = {}, task = MAIN_TASK }
+  return sessions[sid]
+end
+
+local function shown_items(s)
+  return s.lists[s.task] or {}
 end
 
 local function count_done(items)
@@ -37,33 +48,6 @@ local function count_done(items)
     end
   end
   return n
-end
-
-local function update_hint(items)
-  maki.ui.set_status_hint({
-    { string.format(" %d/%d ", count_done(items), #items), "foreground" },
-    { "Ctrl+T", "keybind_key" },
-    { " ", "" },
-  })
-end
-
-local function ensure_win()
-  if buf and win and win:is_open() then
-    return
-  end
-  buf = maki.ui.buf()
-  win = maki.ui.open_win(buf, {
-    split = "panel",
-    height = 4,
-    order = 10,
-    title = " Todos ",
-    border = "rounded",
-    focus = false,
-    visible = false,
-    footer = {
-      { "Ctrl+T", "to hide" },
-    },
-  })
 end
 
 local function build_lines(items)
@@ -77,37 +61,76 @@ local function build_lines(items)
   return lines
 end
 
--- Rebuilt from the focused list on every change. A hidden window still
--- counts as open, so an "open it unless it is" shortcut would leave the
--- panel hidden for good.
-local function sync_panel()
-  local items = items_of(focused.session, focused.task)
+-- Shared by handler and restore, so a call looks the same live and reloaded,
+-- and the UI's recorded clicks replay onto the same toggle.
+local function list_body(items)
+  return ToolView.restore_lines(build_lines(items), BODY_VIEW)
+end
+
+-- A plain buf made during a tool call becomes that call's chat body, and it
+-- would mirror every later list from then on. A scratch buf stays ours.
+local function open_panel(sid)
+  local buf = maki.ui.buf({ scratch = true })
+  local win = maki.ui.open_win(buf, {
+    split = "panel",
+    height = 4,
+    order = 10,
+    title = " Todos ",
+    border = "rounded",
+    focus = false,
+    visible = false,
+    session = sid,
+    footer = {
+      { "Ctrl+T", "to hide" },
+    },
+  })
+  return buf, win
+end
+
+local function collapsed_hint(items)
+  return {
+    { string.format(" %d/%d ", count_done(items), #items), "foreground" },
+    { "Ctrl+T", "keybind_key" },
+    { " ", "" },
+  }
+end
+
+-- The one place that draws a session. The panel shows the list, and while
+-- Ctrl+T hides it the hint shows the count instead. Both live in the
+-- session's tab, so a background session keeps them up to date and they are
+-- right when you switch back. A hidden window still counts as open, so an
+-- "open it unless it is" shortcut would keep the panel hidden for good.
+local function sync(sid)
+  local s = state_of(sid)
+  local items = shown_items(s)
+  local opts = { session = sid }
   if #items == 0 then
-    if win and win:is_open() then
-      win:hide()
+    if s.win then
+      s.win:hide()
     end
-    maki.ui.set_status_hint(nil)
+    maki.ui.set_status_hint(nil, opts)
     return
   end
-  ensure_win()
-  buf:set_lines(build_lines(items))
-  win:set_config({ height = #items + 2 })
-  if hidden[focused.session] then
-    win:hide()
-    update_hint(items)
+  if not (s.win and s.win:is_open()) then
+    s.buf, s.win = open_panel(sid)
+  end
+  s.buf:set_lines(build_lines(items))
+  s.win:set_config({ height = #items + 2 })
+  if s.hidden then
+    s.win:hide()
+    maki.ui.set_status_hint(collapsed_hint(items), opts)
   else
-    win:show()
-    maki.ui.set_status_hint(nil)
+    s.win:show()
+    maki.ui.set_status_hint(nil, opts)
   end
 end
 
 local function store(sid, task, items)
-  todos[sid] = todos[sid] or {}
-  revisions[sid] = revisions[sid] or {}
-  revisions[sid][task] = (revisions[sid][task] or 0) + 1
-  todos[sid][task] = items
-  if sid == focused.session and task == focused.task then
-    sync_panel()
+  local s = state_of(sid)
+  s.revisions[task] = (s.revisions[task] or 0) + 1
+  s.lists[task] = items
+  if task == s.task then
+    sync(sid)
   end
 end
 
@@ -145,6 +168,7 @@ maki.api.register_tool({
     },
   },
   audiences = { "main", "research_sub", "general_sub" },
+  permission = {},
 
   header = function(input)
     return string.format("%d todos", #(input.todos or {}))
@@ -159,39 +183,45 @@ maki.api.register_tool({
     if #items == 0 then
       return nil
     end
-    local body = maki.ui.buf()
-    body:set_lines(build_lines(items))
-    return body
+    return list_body(items)
   end,
 
+  -- Without a session there is no tab to put a panel in.
   handler = function(input, ctx)
     local items = input.todos or {}
-    local sid = ctx:session_id() or ""
-    store(sid, ctx:task_id(), items)
-    return #items == 0 and "Todos cleared" or ""
+    local sid, task = ctx:session_id(), ctx:task_id()
+    if sid then
+      store(sid, task, items)
+    end
+    if #items == 0 then
+      return "Todos cleared"
+    end
+    return { llm_output = "", body = list_body(items) }
   end,
 })
 
 local function toggle()
-  if #items_of(focused.session, focused.task) == 0 then
+  local s = sessions[focused_session]
+  if not s or #shown_items(s) == 0 then
     return
   end
-  hidden[focused.session] = not hidden[focused.session]
-  sync_panel()
+  s.hidden = not s.hidden
+  sync(focused_session)
 end
 
-maki.keymap.set("n", "<C-t>", toggle, { desc = "Toggle todo panel" })
+maki.keymap.set({ "n", "i" }, "<C-t>", toggle, { desc = "Toggle todo panel" })
 
 maki.api.create_autocmd("TodoRead", {
   callback = function(ev)
     local data = ev.data
-    local items = items_of(data.session_id, data.task_id)
+    local s = sessions[data.session_id]
+    local items = s and s.lists[data.task_id] or {}
     local copy = {}
     for i, item in ipairs(items) do
       copy[i] = { content = item.content, status = item.status, priority = item.priority }
     end
     data.items = copy
-    data.revision = revisions[data.session_id] and revisions[data.session_id][data.task_id] or 0
+    data.revision = s and s.revisions[data.task_id] or 0
   end,
 })
 
@@ -203,7 +233,8 @@ maki.api.create_autocmd("TodoUpdate", {
       data.error = "Invalid todo update"
       return
     end
-    local current = revisions[sid] and revisions[sid][task] or 0
+    local s = sessions[sid]
+    local current = s and s.revisions[task] or 0
     if data.revision ~= current then
       data.error = "Todos changed; reopen the editor"
       return
@@ -217,37 +248,46 @@ maki.api.create_autocmd("TodoUpdate", {
       end
     end
     store(sid, task, data.items)
-    data.revision = revisions[sid][task]
+    data.revision = sessions[sid].revisions[task]
   end,
 })
 
-maki.api.create_autocmd({ "TurnEnd", "SessionReset", "SessionEnd" }, {
+-- The shared main list survives a turn; subagent lists end with the turn.
+maki.api.create_autocmd({ "TurnEnd", "SessionReset" }, {
   callback = function(ev)
-    local sid = ev.data and ev.data.session_id or ""
+    local sid = ev.data.session_id
+    local s = sessions[sid]
+    if not s then
+      return
+    end
     if ev.event == "TurnEnd" then
-      if todos[sid] then
-        for task in pairs(todos[sid]) do
-          if task ~= MAIN_TASK then
-            todos[sid][task] = nil
-            revisions[sid][task] = nil
-          end
+      for task in pairs(s.lists) do
+        if task ~= MAIN_TASK then
+          s.lists[task], s.revisions[task] = nil, nil
         end
       end
-      hidden[sid] = nil
     else
-      todos[sid], hidden[sid], revisions[sid] = nil, nil, nil
+      s.lists, s.revisions = {}, {}
     end
-    if sid == focused.session then
-      sync_panel()
-    end
+    s.hidden = nil
+    sync(sid)
   end,
 })
 
--- Fires on a session switch too, so this is the one focus event the panel
--- needs to follow.
+-- The host already closes the panel and drops the hint when a session leaves
+-- its tab, so forgetting the state is all that is left to do.
+maki.api.create_autocmd("SessionEnd", {
+  callback = function(ev)
+    sessions[ev.data.session_id] = nil
+  end,
+})
+
+-- Also fires on a tab switch, which is how Ctrl+T learns the tab on screen.
+-- Each tab has its own panel, so all we track per tab is whose chat it shows.
 maki.api.create_autocmd("TaskFocusChanged", {
   callback = function(ev)
-    focused = { session = ev.data.session_id, task = ev.data.id }
-    sync_panel()
+    focused_session = ev.data.session_id
+    state_of(focused_session).task = ev.data.id
+    sync(focused_session)
   end,
 })
