@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use flume::Sender;
 use futures::future::join_all;
 use maki_storage::id::SessionRef;
+use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
 use maki_config::providers::{Protocol, ProvidersConfig};
@@ -153,7 +154,7 @@ impl Provider for LocalEndpoint {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -163,12 +164,20 @@ impl Provider for LocalEndpoint {
             if matches!(self.protocol, Some(Protocol::OpenaiResponses)) {
                 let mut buf = String::new();
                 let system = super::with_prefix(&self.system_prefix, system, &mut buf);
-                let mut body = responses::build_body(model, messages, system, tools);
+                let mut body = responses::build_body(
+                    model,
+                    messages,
+                    system,
+                    tools,
+                    false,
+                    responses::SystemChannel::Instructions,
+                );
                 body["return_progress"] = serde_json::Value::Bool(true);
                 // TODO: wire thinking budget into responses API when llama.cpp supports it
                 return responses::do_stream(
                     self.compat.client(),
                     model,
+                    &HeaderMap::new(),
                     &body,
                     event_tx,
                     &auth,
@@ -187,7 +196,7 @@ impl Provider for LocalEndpoint {
                 .apply_thinking(&mut body, model, self.thinking_fallback);
 
             self.compat
-                .do_stream(model, &[], &body, event_tx, &auth)
+                .do_stream(model, &HeaderMap::new(), &body, event_tx, &auth)
                 .await
         })
     }
@@ -761,7 +770,7 @@ mod tests {
         .unwrap();
         let auth = ep.auth.lock().unwrap();
         assert_eq!(auth.base_url.as_deref(), Some("http://x:1234/v1"));
-        assert!(auth.headers.is_empty());
+        assert!(auth.header_list().is_empty());
     }
 
     #[test]
@@ -771,8 +780,8 @@ mod tests {
             LocalEndpoint::build(&OLLAMA, Timeouts::default(), Some(pool), None, None).unwrap();
         let auth = ep.auth.lock().unwrap();
         assert_eq!(auth.base_url.as_deref(), Some("https://ollama.com/v1"));
-        assert_eq!(auth.headers.len(), 1);
-        assert_eq!(auth.headers[0].1, "Bearer test-key");
+        assert_eq!(auth.header_list().len(), 1);
+        assert_eq!(auth.header_list()[0].1, "Bearer test-key");
     }
 
     #[test]
@@ -788,8 +797,8 @@ mod tests {
         .unwrap();
         let auth = ep.auth.lock().unwrap();
         assert_eq!(auth.base_url.as_deref(), Some("http://local:1234/v1"));
-        assert_eq!(auth.headers.len(), 1);
-        assert_eq!(auth.headers[0].1, "Bearer test-key");
+        assert_eq!(auth.header_list().len(), 1);
+        assert_eq!(auth.header_list()[0].1, "Bearer test-key");
     }
 
     #[test]
@@ -814,7 +823,7 @@ mod tests {
         .unwrap();
         let auth = ep.auth.lock().unwrap();
         assert_eq!(auth.base_url.as_deref(), Some("http://x:1234/v1"));
-        assert!(auth.headers.is_empty());
+        assert!(auth.header_list().is_empty());
     }
 
     #[test]
@@ -858,6 +867,7 @@ mod tests {
     /// on a local slug, so each one has to pick its wire here.
     mod protocol_wire {
         use test_case::test_case;
+        use tokio::sync::mpsc::unbounded_channel;
 
         use super::super::*;
         use crate::Timeouts;
@@ -876,7 +886,7 @@ mod tests {
             let ep =
                 LocalEndpoint::build(&LLAMACPP, Timeouts::default(), None, host, protocol).unwrap();
             let model = Model::from_spec("llama-cpp/default").unwrap();
-            let (tx, _rx) = flume::unbounded();
+            let (tx, _rx) = unbounded_channel();
             let _ = ep
                 .stream_message(
                     &model,

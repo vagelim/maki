@@ -1,51 +1,31 @@
-use std::env;
 use std::io::{Cursor, IsTerminal, stdout};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::sync::mpsc::Sender;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use maki_highlight::pool::{Job, job_thread};
 use maki_providers::ImageSource;
 use ratatui::layout::Size;
-use ratatui_image::{
-    FontSize,
-    picker::{Picker, ProtocolType},
-    sliced::SlicedProtocol,
-};
+use ratatui_image::{FontSize, picker::Picker, sliced::SlicedProtocol};
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::oneshot::{self, Receiver};
 
 use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
 use crate::repaint::Dirty;
+use crate::terminal;
 
 const MAX_IMAGE_ROWS: u16 = 20;
 const FALLBACK_FONT_SIZE: FontSize = FontSize::new(10, 20);
 const DECODE_THREAD: &str = "inline-image";
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static DECODE_JOBS: OnceLock<flume::Sender<DecodeJob>> = OnceLock::new();
 
-type DecodeJob = Box<dyn FnOnce() + Send + 'static>;
-
-/// Decoding gets its own thread rather than `maki_highlight::pool`: that one is
-/// single threaded to bound syntect's regex cache, and a multi-megabyte decode
-/// queued ahead of the transcript's highlight jobs stalls the whole UI.
-fn decode_jobs() -> &'static flume::Sender<DecodeJob> {
-    DECODE_JOBS.get_or_init(|| {
-        let (tx, rx) = flume::unbounded::<DecodeJob>();
-        thread::Builder::new()
-            .name(DECODE_THREAD.into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                        tracing::error!("inline image decode panicked");
-                    }
-                }
-            })
-            .expect("failed to spawn the inline image thread");
-        tx
-    })
-}
+/// Decoding gets a thread of its own rather than the highlight one: that one
+/// is single threaded to bound syntect's regex cache, and a multi-megabyte
+/// decode queued ahead of the transcript's highlight jobs stalls the whole UI.
+static DECODE_JOBS: LazyLock<Sender<Job>> = LazyLock::new(|| job_thread(DECODE_THREAD));
 
 pub(crate) fn invalidate() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -56,10 +36,10 @@ pub(crate) fn generation() -> u64 {
 }
 
 pub(crate) fn picker(inline_images: bool) -> Option<Picker> {
-    if !stdout().is_terminal() {
+    if !inline_images || !stdout().is_terminal() {
         return None;
     }
-    let protocol = protocol_from_env(inline_images, |key| env::var(key).ok())?;
+    let protocol = terminal::caps().image_protocol?;
     let font = crossterm::terminal::window_size()
         .ok()
         .filter(|size| size.columns > 0 && size.rows > 0)
@@ -72,35 +52,6 @@ pub(crate) fn picker(inline_images: bool) -> Option<Picker> {
     Some(picker)
 }
 
-/// An allowlist rather than trusting what the terminal advertises: one that
-/// claims graphics it does not have paints escape bytes all over the UI. When
-/// the guess is wrong anyway, `ui.inline_images = false` is the way out. An
-/// unrecognized `TERM_PROGRAM` (tmux and some shell configs set it) falls
-/// through to `TERM`, which kitty sets itself and forwards over ssh.
-fn protocol_from_env(
-    inline_images: bool,
-    get: impl Fn(&str) -> Option<String>,
-) -> Option<ProtocolType> {
-    if !inline_images {
-        return None;
-    }
-    if ["TMUX", "STY", "ZELLIJ"]
-        .iter()
-        .any(|key| get(key).is_some())
-    {
-        return None;
-    }
-    match get("TERM_PROGRAM").as_deref() {
-        Some("ghostty" | "kitty") => return Some(ProtocolType::Kitty),
-        Some("iTerm.app" | "WezTerm") => return Some(ProtocolType::Iterm2),
-        _ => {}
-    }
-    match get("TERM").as_deref() {
-        Some("xterm-kitty" | "xterm-ghostty") => Some(ProtocolType::Kitty),
-        _ => None,
-    }
-}
-
 enum ImageState {
     Idle {
         height: u16,
@@ -108,7 +59,7 @@ enum ImageState {
     Pending {
         width: u16,
         height: u16,
-        result: flume::Receiver<Result<SlicedProtocol>>,
+        result: Receiver<Result<SlicedProtocol>>,
     },
     Ready {
         width: u16,
@@ -182,7 +133,7 @@ impl InlineImage {
             } if *encoded_width == width => return,
             _ => {}
         }
-        let (tx, result) = flume::bounded(1);
+        let (tx, result) = oneshot::channel();
         let source = self.source.clone();
         let picker = picker.clone();
         self.state = ImageState::Pending {
@@ -190,21 +141,21 @@ impl InlineImage {
             height: self.height(),
             result,
         };
-        let _ = decode_jobs().send(Box::new(move || {
-            if !tx.is_disconnected() {
+        let _ = DECODE_JOBS.send(Box::new(move || {
+            if !tx.is_closed() {
                 let _ = tx.send(encode(&source, &picker, width));
             }
         }));
     }
 
     pub fn poll(&mut self) -> Dirty {
-        let ImageState::Pending { width, result, .. } = &self.state else {
+        let ImageState::Pending { width, result, .. } = &mut self.state else {
             return Dirty::NO;
         };
         let result = match result.try_recv() {
             Ok(result) => result,
-            Err(flume::TryRecvError::Empty) => return Dirty::NO,
-            Err(flume::TryRecvError::Disconnected) => {
+            Err(TryRecvError::Empty) => return Dirty::NO,
+            Err(TryRecvError::Closed) => {
                 self.state = ImageState::Failed;
                 return Dirty::YES;
             }
@@ -272,8 +223,9 @@ mod tests {
         picker::{Picker, ProtocolType},
     };
     use test_case::test_case;
+    use tokio::sync::oneshot;
 
-    use super::{ImageState, InlineImage, encode, protocol_from_env};
+    use super::{ImageState, InlineImage, encode};
     use crate::repaint::Dirty;
 
     const EXPECTED_IDLE: &str = "nothing to encode with, so the image must stay idle";
@@ -282,35 +234,6 @@ mod tests {
     const MALFORMED_IMAGE: &[u8] = b"not an image";
     const IMAGE_WIDTH: u16 = 4;
     const IMAGE_HEIGHT: u16 = 6;
-    const TERM_PROGRAM: &str = "TERM_PROGRAM";
-    const TERM: &str = "TERM";
-    const KITTY_PROGRAM: &str = "kitty";
-    const KITTY_TERM: &str = "xterm-kitty";
-    const UNKNOWN_PROGRAM: &str = "unknown";
-
-    fn protocol(inline_images: bool, env: &[(&str, &str)]) -> Option<ProtocolType> {
-        protocol_from_env(inline_images, |key| {
-            env.iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, value)| (*value).into())
-        })
-    }
-
-    #[test_case(&[(TERM_PROGRAM, "iTerm.app")], Some(ProtocolType::Iterm2); "known_terminal")]
-    #[test_case(&[(TERM, KITTY_TERM)], Some(ProtocolType::Kitty); "known_term")]
-    #[test_case(&[(TERM_PROGRAM, UNKNOWN_PROGRAM), (TERM, KITTY_TERM)], Some(ProtocolType::Kitty); "unsupported_program_falls_back_to_term")]
-    #[test_case(&[(TERM_PROGRAM, UNKNOWN_PROGRAM), (TERM, "xterm-256color")], None; "unsupported_program_and_term")]
-    #[test_case(&[], None; "missing_env")]
-    #[test_case(&[(TERM_PROGRAM, KITTY_PROGRAM), ("TMUX", "mux")], None; "multiplexer")]
-    fn protocol_env_uses_safe_fallback(env: &[(&str, &str)], expected: Option<ProtocolType>) {
-        assert_eq!(protocol(true, env), expected);
-    }
-
-    #[test_case(&[(TERM_PROGRAM, KITTY_PROGRAM)]; "term_program")]
-    #[test_case(&[(TERM, KITTY_TERM)]; "term")]
-    fn disabled_inline_images_yields_no_protocol(env: &[(&str, &str)]) {
-        assert_eq!(protocol(false, env), None);
-    }
 
     #[test_case(false; "valid_png")]
     #[test_case(true; "malformed_image")]
@@ -347,8 +270,8 @@ mod tests {
         // Encode here and hand the answer over instead of waiting on the real
         // decode thread, which is how this test would start failing at 3am on a
         // loaded machine.
-        let (tx, result) = flume::bounded(1);
-        tx.send(encode(&source, &picker, IMAGE_WIDTH))?;
+        let (tx, result) = oneshot::channel();
+        assert!(tx.send(encode(&source, &picker, IMAGE_WIDTH)).is_ok());
         image.state = ImageState::Pending {
             width: IMAGE_WIDTH,
             height: 1,

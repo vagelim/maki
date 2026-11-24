@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
 use std::thread::{self, JoinHandle};
 
 use common::{
@@ -14,10 +15,12 @@ use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{AgentMode, Envelope, SessionMailbox, ToolDoneEvent};
+use maki_lua::test_support::wait_reply;
 use maki_lua::{MoveOutcome, PluginHost, UiAction};
 use maki_storage::id::MakiId;
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const PLUGIN: &str = "background_move_test";
 const CALL_ID: &str = "toolu_move";
@@ -226,16 +229,15 @@ end)
 struct Host {
     reg: Arc<ToolRegistry>,
     host: PluginHost,
-    ui: flume::Receiver<UiAction>,
+    ui: UnboundedReceiver<UiAction>,
 }
 
 impl Host {
     fn new() -> Self {
         let reg = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
         host.load_source(PLUGIN, SRC).unwrap();
-        host.ui_attachment().attach();
-        let ui = host.ui_action_rx();
+        let ui = host.take_ui_action_rx().unwrap();
         Self { reg, host, ui }
     }
 
@@ -254,8 +256,8 @@ impl Host {
     }
 
     /// The final reply of a moved call, as its task tab gets it.
-    fn task_done(&self) -> ToolDoneEvent {
-        next_task_done(&self.ui)
+    fn task_done(&mut self) -> ToolDoneEvent {
+        next_task_done(&mut self.ui)
     }
 }
 
@@ -268,7 +270,7 @@ fn as_subagent(ctx: &mut ToolContext, mailbox: &SessionMailbox) {
 
 struct Running {
     id: String,
-    events: flume::Receiver<Envelope>,
+    events: UnboundedReceiver<Envelope>,
     call: JoinHandle<ToolDoneEvent>,
     run: CancelTrigger,
 }
@@ -302,12 +304,12 @@ impl Running {
         }
     }
 
-    fn wait_movable(&self) {
-        wait_movable(&self.events, &self.id);
+    fn wait_movable(&mut self) {
+        wait_movable(&mut self.events, &self.id);
     }
 
-    fn wait_live_buf(&self) {
-        wait_live_buf(&self.events, &self.id);
+    fn wait_live_buf(&mut self) {
+        wait_live_buf(&mut self.events, &self.id);
     }
 
     /// Ends the run once the call answered, the way a turn ends on its last
@@ -325,7 +327,7 @@ fn movable_input() -> Value {
 
 /// Moves a running `movable` call by the user and checks its receipt.
 fn moved(host: &Host, chat: &Chat) -> Running {
-    let running = Running::start(host, chat.id, MOVABLE, movable_input());
+    let mut running = Running::start(host, chat.id, MOVABLE, movable_input());
     running.wait_movable();
     assert_eq!(host.request(), MoveOutcome::Moved);
     running
@@ -333,7 +335,7 @@ fn moved(host: &Host, chat: &Chat) -> Running {
 
 #[test]
 fn a_receipt_answers_the_dispatcher_and_the_final_reply_reaches_the_chat_once() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
     let result = moved(&host, &chat).result();
 
@@ -354,7 +356,7 @@ fn a_receipt_answers_the_dispatcher_and_the_final_reply_reaches_the_chat_once() 
 
 #[test]
 fn a_second_request_finds_the_call_already_moved() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
     let running = moved(&host, &chat);
 
@@ -370,7 +372,7 @@ fn a_second_request_finds_the_call_already_moved() {
 
 #[test]
 fn clicks_still_reach_a_moved_call() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
     assert!(moved(&host, &chat).result().backgrounded);
 
@@ -388,10 +390,10 @@ fn clicks_still_reach_a_moved_call() {
 /// batch child to settle queues its highlight as the batch returns.
 #[test]
 fn async_run_from_a_moved_call_outlives_its_final_reply() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
-    let running = Running::start(&host, chat.id, LATE, json!({}));
-    let body = wait_live_buf(&running.events, &running.id);
+    let mut running = Running::start(&host, chat.id, LATE, json!({}));
+    let body = wait_live_buf(&mut running.events, &running.id);
     running.wait_movable();
     assert_eq!(host.request(), MoveOutcome::Moved);
     assert!(running.result().backgrounded);
@@ -415,7 +417,7 @@ fn a_declining_hook_keeps_the_call_in_the_foreground(reason: Option<&str>, expec
     if let Some(reason) = reason {
         input["reason"] = json!(reason);
     }
-    let running = Running::start(&host, chat.id, MOVABLE, input);
+    let mut running = Running::start(&host, chat.id, MOVABLE, input);
     running.wait_movable();
 
     assert_eq!(host.request(), MoveOutcome::NotMovable(expected.to_owned()));
@@ -431,7 +433,7 @@ fn a_declining_hook_keeps_the_call_in_the_foreground(reason: Option<&str>, expec
 fn a_call_without_a_hook_has_nothing_to_move() {
     let host = Host::new();
     let chat = Chat::live();
-    let running = Running::start(&host, chat.id, PLAIN, json!({}));
+    let mut running = Running::start(&host, chat.id, PLAIN, json!({}));
     running.wait_live_buf();
 
     assert_eq!(host.request(), MoveOutcome::NoHook);
@@ -448,7 +450,7 @@ fn a_call_without_a_hook_has_nothing_to_move() {
 fn a_finish_that_beats_the_move_is_the_only_answer() {
     let host = Host::new();
     let chat = Chat::live();
-    let running = Running::start(&host, chat.id, RACING, json!({}));
+    let mut running = Running::start(&host, chat.id, RACING, json!({}));
     running.wait_movable();
 
     assert_eq!(host.request(), MoveOutcome::NoHook);
@@ -463,9 +465,9 @@ fn a_finish_that_beats_the_move_is_the_only_answer() {
 /// Rust backstop both lapse while it sleeps, and neither may end it.
 #[test]
 fn a_nested_call_outlives_its_deadlines_once_the_scope_moved() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
-    let running = Running::start(
+    let mut running = Running::start(
         &host,
         chat.id,
         OUTER,
@@ -489,12 +491,12 @@ fn a_nested_call_outlives_its_deadlines_once_the_scope_moved() {
 fn a_reload_passes_a_moved_call_with_a_parked_nested_child() {
     let host = Host::new();
     let chat = Chat::live();
-    let running = Running::start(&host, chat.id, NESTING, json!({}));
+    let mut running = Running::start(&host, chat.id, NESTING, json!({}));
     running.wait_movable();
     assert_eq!(host.request(), MoveOutcome::Moved);
     assert!(running.result().backgrounded);
 
-    let (unloaded_tx, unloaded_rx) = flume::bounded(1);
+    let (unloaded_tx, unloaded_rx) = sync_channel(1);
     let reloading = thread::spawn(move || {
         let _ = unloaded_tx.send(host.host.unload(BYSTANDER_PLUGIN).is_ok());
         host
@@ -504,7 +506,7 @@ fn a_reload_passes_a_moved_call_with_a_parked_nested_child() {
         Ok(true),
         "the reload drain waited on the moved call's child"
     );
-    let host = reloading.join().expect("reload thread");
+    let mut host = reloading.join().expect("reload thread");
 
     host.release(CHILD);
     assert_eq!(
@@ -515,7 +517,7 @@ fn a_reload_passes_a_moved_call_with_a_parked_nested_child() {
 
 #[test]
 fn a_background_deadline_moves_the_call_with_a_live_chat() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
     let mut input = movable_input();
     input["deadline"] = json!(0);
@@ -552,7 +554,7 @@ fn a_background_deadline_times_out_without_a_live_chat() {
 /// so a quit before then keeps it for the session meta.
 #[test]
 fn a_moved_calls_receipt_is_unsettled_until_its_notice_is_drained() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
     assert!(moved(&host, &chat).result().backgrounded);
 
@@ -568,10 +570,10 @@ fn a_moved_calls_receipt_is_unsettled_until_its_notice_is_drained() {
 
 #[test]
 fn the_user_moves_a_subagents_call_and_it_reports_to_the_subagent() {
-    let host = Host::new();
+    let mut host = Host::new();
     let chat = Chat::live();
     let subagent = SessionMailbox::register(MakiId::generate());
-    let running = Running::start_as(&host, chat.id, CALL_ID, MOVABLE, movable_input(), |ctx| {
+    let mut running = Running::start_as(&host, chat.id, CALL_ID, MOVABLE, movable_input(), |ctx| {
         as_subagent(ctx, &subagent)
     });
     running.wait_movable();
@@ -616,7 +618,7 @@ fn a_subagents_background_deadline_times_out() {
 /// layers before the chat, the task tab, or a waiting `task_stop` sees it.
 #[test]
 fn a_moved_calls_receipt_and_final_reply_pass_the_output_layers() {
-    let host = Host::new();
+    let mut host = Host::new();
     host.host
         .load_source(REDACTOR_PLUGIN, REDACTOR_SRC)
         .unwrap();
@@ -660,7 +662,7 @@ fn a_refused_entry_leaves_the_call_unmoved() {
     let host = Host::new();
     let chat = Chat::live();
     let mut scope = None;
-    let running = Running::start_as(&host, chat.id, CALL_ID, MOVABLE, movable_input(), |ctx| {
+    let mut running = Running::start_as(&host, chat.id, CALL_ID, MOVABLE, movable_input(), |ctx| {
         scope = ctx.call.clone();
     });
     running.wait_movable();
@@ -686,7 +688,7 @@ fn an_esc_while_the_hook_is_parked_ends_the_call_quietly() {
     let host = Host::new();
     let chat = Chat::live();
     let input = json!({ "receipt": RECEIPT, "final": FINAL, "park_hook": true });
-    let running = Running::start(&host, chat.id, MOVABLE, input);
+    let mut running = Running::start(&host, chat.id, MOVABLE, input);
     running.wait_movable();
     let outcome = host
         .host
@@ -698,7 +700,7 @@ fn an_esc_while_the_hook_is_parked_ends_the_call_quietly() {
     host.release(HOOK);
 
     assert_eq!(
-        outcome.recv_timeout(WAIT).expect("move outcome"),
+        wait_reply(outcome, WAIT).expect("move outcome"),
         MoveOutcome::NotMovable(CANCELLED.to_owned())
     );
     host.release(MOVABLE);
@@ -714,7 +716,7 @@ fn a_call_over_the_task_cap_stays_in_the_foreground() {
     let chat = Chat::live();
     for n in 0..TASK_CAP {
         let id = format!("{CALL_ID}_{n}");
-        let running = Running::start_as(&host, chat.id, &id, MOVABLE, movable_input(), |_| {});
+        let mut running = Running::start_as(&host, chat.id, &id, MOVABLE, movable_input(), |_| {});
         running.wait_movable();
         assert_eq!(
             request_move(&host.host.event_handle(), &id),
@@ -723,7 +725,7 @@ fn a_call_over_the_task_cap_stays_in_the_foreground() {
         assert!(running.result().backgrounded);
     }
 
-    let running = Running::start(&host, chat.id, MOVABLE, movable_input());
+    let mut running = Running::start(&host, chat.id, MOVABLE, movable_input());
     running.wait_movable();
     assert_eq!(
         host.request(),

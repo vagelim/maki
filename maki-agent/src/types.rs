@@ -2,11 +2,11 @@ use std::any::Any;
 use std::fmt::Write;
 use std::ops::AddAssign;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use flume::{Receiver, Sender};
+use futures::FutureExt;
 use maki_config::ToolKey;
 use maki_providers::{
     AgentError, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason, TaskEnd,
@@ -15,9 +15,14 @@ use maki_providers::{
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use strum::Display;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, watch};
+use tracing::warn;
 
 use crate::SessionControl;
 pub const NO_FILES_FOUND: &str = "No files found";
+const UNPRICED_UNDER_CAP: &str =
+    "maki has no price for this model, so --max-budget-usd does not count its turns";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepFileEntry {
@@ -612,6 +617,8 @@ pub enum DoneReason {
     EndTurn,
     MaxTokens,
     MaxTurns,
+    /// The session spent its `max_budget_usd`.
+    MaxBudget,
     Cancelled,
     /// A manual `/compact` ended the run, but no user turn ended with it, so
     /// a goal loop should not treat this as a turn boundary.
@@ -639,6 +646,11 @@ pub enum SteerKind {
     MessageDropped,
     /// `agent.stop` kept the run going after the model ended its turn.
     Continued,
+    /// `agent.compact.before` deferred an automatic compaction; the text is
+    /// the nudge that becomes the model's next message.
+    CompactDeferred,
+    /// The layer's post-compaction words from `agent.compact.before`.
+    CompactContinued,
 }
 
 /// Why a session ended, as `SessionEnd` handlers see it in `data.reason`.
@@ -658,7 +670,8 @@ pub enum SessionEndReason {
     /// `/reload` is rebuilding the plugin host. The session carries on in the
     /// next generation, so a handler cleaning up for good wants `Shutdown`.
     Reload,
-    /// An ACP client started or loaded a session over this one.
+    /// An ACP client loaded this session again while it was open, and the
+    /// reload took its place.
     Replaced,
     /// A headless run finished.
     Completed,
@@ -864,25 +877,32 @@ impl AgentEvent {
 /// Wakes the UI loop so a change made on another thread is painted now, not on
 /// the loop's next timed poll. Wakes pile up into one until the loop looks, so
 /// a plugin writing in a tight loop costs one frame, not one per write.
-#[derive(Clone)]
-pub struct UiWaker(Sender<()>);
+#[derive(Clone, Default)]
+pub struct UiWaker(Arc<Notify>);
 
 impl UiWaker {
-    pub fn new() -> (Self, Receiver<()>) {
-        let (tx, rx) = flume::bounded(1);
-        (Self(tx), rx)
+    pub fn wake(&self) {
+        self.0.notify_one();
     }
 
-    pub fn wake(&self) {
-        let _ = self.0.try_send(());
+    /// Resolves once a wake came in that the loop has not taken yet.
+    pub async fn woken(&self) {
+        self.0.notified().await;
+    }
+
+    /// Takes a pending wake without waiting for one.
+    pub fn take_wake(&self) -> bool {
+        self.woken().now_or_never().is_some()
     }
 }
 
 /// Append-only buffer for streaming tool output to the UI. Writers append
-/// under a Mutex, readers get a cheap Arc clone through a [`BufWatch`].
+/// to a watch channel, readers get a cheap Arc clone through a [`BufWatch`].
 pub struct SharedBuf {
-    committed: Mutex<BufferSnapshot>,
-    version: AtomicU64,
+    committed: watch::Sender<BufferSnapshot>,
+    /// Never marks anything seen, so a watch cloned from it sees the buf's
+    /// content once a write happened, and nothing on an untouched buf.
+    unseen: watch::Receiver<BufferSnapshot>,
     /// Only a buffer shown in a plugin window gets one, since the UI reads
     /// those on a tick. A tool body is repainted by the agent events that
     /// carry it.
@@ -897,9 +917,10 @@ pub struct SharedBuf {
 
 impl SharedBuf {
     pub fn new() -> Self {
+        let (committed, unseen) = watch::channel(BufferSnapshot::default());
         Self {
-            committed: Mutex::default(),
-            version: AtomicU64::new(0),
+            committed,
+            unseen,
             waker: OnceLock::new(),
             on_change: Mutex::new(None),
             click: Mutex::new(None),
@@ -958,10 +979,9 @@ impl SharedBuf {
     }
 
     pub fn append(&self, line: SnapshotLine) {
-        let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut guard.lines).push(line);
-        drop(guard);
-        self.changed();
+        self.committed
+            .send_modify(|snapshot| Arc::make_mut(&mut snapshot.lines).push(line));
+        self.notify_change();
     }
 
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
@@ -970,26 +990,15 @@ impl SharedBuf {
 
     /// See [`BufferSnapshot::head`].
     pub fn set_lines_with_head(&self, lines: Vec<SnapshotLine>, head: usize) {
-        let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = BufferSnapshot {
+        self.committed.send_replace(BufferSnapshot {
             lines: Arc::new(lines),
             head,
-        };
-        drop(guard);
-        self.changed();
-    }
-
-    fn changed(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+        });
         self.notify_change();
     }
 
     pub fn len(&self) -> usize {
-        self.committed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lines
-            .len()
+        self.committed.borrow().lines.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1001,10 +1010,7 @@ impl SharedBuf {
     }
 
     pub fn take(&self) -> BufferSnapshot {
-        self.committed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.committed.borrow().clone()
     }
 }
 
@@ -1013,26 +1019,25 @@ impl SharedBuf {
 /// own mark, and one reading never hides a change from the other.
 pub struct BufWatch {
     buf: Arc<SharedBuf>,
-    seen: u64,
+    rx: watch::Receiver<BufferSnapshot>,
 }
 
 impl BufWatch {
     pub fn new(buf: Arc<SharedBuf>) -> Self {
-        Self { buf, seen: 0 }
+        let rx = buf.unseen.clone();
+        Self { buf, rx }
     }
 
     pub fn buf(&self) -> &Arc<SharedBuf> {
         &self.buf
     }
 
-    /// The buf's lines, if they changed since this watch last looked. The
-    /// copy may already hold a later change, which the next look reads again.
+    /// The buf's lines, if they changed since this watch last looked.
     pub fn changed(&mut self) -> Option<BufferSnapshot> {
-        let version = self.buf.version.load(Ordering::Acquire);
-        (version != self.seen).then(|| {
-            self.seen = version;
-            self.buf.take()
-        })
+        self.rx
+            .has_changed()
+            .unwrap_or(false)
+            .then(|| self.rx.borrow_and_update().clone())
     }
 }
 
@@ -1291,9 +1296,32 @@ impl CostTally {
 pub struct RunLedger {
     totals: Mutex<RunTotals>,
     parent: Option<Arc<RunLedger>>,
+    /// The session's dollar cap. Only a root ledger has one: children pass
+    /// their spend up, so the root sees every run, subagent and compaction.
+    cap: Option<f64>,
+    warned_unpriced: AtomicBool,
 }
 
 impl RunLedger {
+    /// A root ledger that stops the session once `limit_usd` is spent.
+    pub fn capped(limit_usd: f64) -> Self {
+        Self {
+            cap: Some(limit_usd),
+            ..Self::default()
+        }
+    }
+
+    /// Whether this ledger or one above it has spent its cap. Spend is booked
+    /// after the fact, so the check sits before each request.
+    pub fn exhausted(&self) -> bool {
+        self.cap
+            .is_some_and(|cap| self.totals().cost.is_some_and(|spent| spent >= cap))
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.exhausted())
+    }
+
     pub fn child(parent: &Arc<Self>) -> Arc<Self> {
         Self::carrying(parent, RunTotals::default())
     }
@@ -1304,6 +1332,7 @@ impl RunLedger {
         Arc::new(Self {
             totals: Mutex::new(carried),
             parent: Some(Arc::clone(parent)),
+            ..Self::default()
         })
     }
 
@@ -1313,6 +1342,13 @@ impl RunLedger {
             cost,
             list_cost,
         };
+        if self.first_unpriced_turn_under_cap(cost) {
+            warn!(
+                cap_usd = self.cap,
+                "unpriced turn, budget cap cannot count it"
+            );
+            eprintln!("warning: {UNPRICED_UNDER_CAP}");
+        }
         if let Some(parent) = &self.parent {
             parent.add(usage, cost, list_cost);
         }
@@ -1320,6 +1356,10 @@ impl RunLedger {
 
     pub fn totals(&self) -> RunTotals {
         *self.locked()
+    }
+
+    fn first_unpriced_turn_under_cap(&self, cost: Option<f64>) -> bool {
+        self.cap.is_some() && cost.is_none() && !self.warned_unpriced.swap(true, Ordering::Relaxed)
     }
 
     /// A poisoned lock only means another run panicked mid-update. The totals
@@ -1344,7 +1384,7 @@ pub struct SubagentInfo {
     #[serde(skip)]
     pub opts: Option<RequestOptions>,
     #[serde(skip)]
-    pub answer_tx: Option<flume::Sender<String>>,
+    pub answer_tx: Option<UnboundedSender<String>>,
     /// How a host reaches this subagent: its inbox, status and stop. Every
     /// subagent has one, so a chat without one has not heard from its
     /// subagent yet.
@@ -1359,18 +1399,18 @@ pub struct SubagentInfo {
 
 #[derive(Debug, Clone)]
 pub struct EventSender {
-    tx: Sender<Envelope>,
+    tx: UnboundedSender<Envelope>,
     run_id: u64,
 }
 
 impl EventSender {
-    pub fn new(tx: Sender<Envelope>, run_id: u64) -> Self {
+    pub fn new(tx: UnboundedSender<Envelope>, run_id: u64) -> Self {
         Self { tx, run_id }
     }
 
     pub fn send(&self, event: impl Into<AgentEvent>) -> Result<(), AgentError> {
         self.tx
-            .try_send(Envelope {
+            .send(Envelope {
                 event: event.into(),
                 subagent: None,
                 run_id: self.run_id,
@@ -1379,11 +1419,11 @@ impl EventSender {
     }
 
     pub fn send_envelope(&self, envelope: Envelope) -> Result<(), AgentError> {
-        self.tx.try_send(envelope).map_err(|_| AgentError::Channel)
+        self.tx.send(envelope).map_err(|_| AgentError::Channel)
     }
 
     pub fn try_send(&self, event: impl Into<AgentEvent>) {
-        let _ = self.tx.try_send(Envelope {
+        let _ = self.tx.send(Envelope {
             event: event.into(),
             subagent: None,
             run_id: self.run_id,
@@ -1419,7 +1459,7 @@ pub struct Envelope {
 /// [`EventSender`] clones until the VM garbage-collects them, which never
 /// happens on an idle VM.
 pub fn event_stream() -> (EventStreamGuard, SessionEvents) {
-    let (tx, rx) = flume::unbounded();
+    let (tx, rx) = unbounded_channel();
     (EventStreamGuard { tx }, SessionEvents { rx, closed: false })
 }
 
@@ -1432,7 +1472,7 @@ pub fn event_stream() -> (EventStreamGuard, SessionEvents) {
 /// collector's schedule.
 #[derive(Debug)]
 pub struct EventStreamGuard {
-    tx: Sender<Envelope>,
+    tx: UnboundedSender<Envelope>,
 }
 
 impl EventStreamGuard {
@@ -1443,7 +1483,7 @@ impl EventStreamGuard {
 
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(Envelope {
+        let _ = self.tx.send(Envelope {
             event: AgentEvent::StreamClosed,
             subagent: None,
             run_id: 0,
@@ -1455,7 +1495,7 @@ impl Drop for EventStreamGuard {
 /// split the terminal item and one of them would wait forever.
 #[derive(Debug)]
 pub struct SessionEvents {
-    rx: Receiver<Envelope>,
+    rx: UnboundedReceiver<Envelope>,
     /// Kept instead of dropping `rx`, so a retained [`EventSender`] still
     /// reports success: the stream ends because the marker said so, never
     /// because a sender happened to notice a dead channel.
@@ -1468,14 +1508,14 @@ impl SessionEvents {
     /// delivered first and everything sent after it is lost. That is why a
     /// session drops its guard only once the run returned and history landed.
     ///
-    /// Cancel-safe: the only suspension point is flume's `recv_async`, which
+    /// Cancel-safe: the only suspension point is tokio's `recv`, which
     /// leaves a queued envelope in the queue when dropped.
     pub async fn next(&mut self) -> Option<Envelope> {
         if self.closed {
             return None;
         }
-        match self.rx.recv_async().await {
-            Ok(envelope) if !matches!(envelope.event, AgentEvent::StreamClosed) => Some(envelope),
+        match self.rx.recv().await {
+            Some(envelope) if !matches!(envelope.event, AgentEvent::StreamClosed) => Some(envelope),
             _ => {
                 self.closed = true;
                 None
@@ -1869,16 +1909,14 @@ mod tests {
         assert_eq!(buf.read().len(), 3);
     }
 
-    #[test]
-    fn shared_buf_poisoned_mutex_recovery() {
+    #[test_case(&[],         ""     ; "emptied_buf_reports_the_write")]
+    #[test_case(&["a", "b"], "a\nb" ; "written_buf_shows_its_content")]
+    fn fresh_watch_sees_what_was_written(written: &[&str], expected: &str) {
         let buf = Arc::new(SharedBuf::new());
-        let buf2 = Arc::clone(&buf);
-        let h = std::thread::spawn(move || {
-            let _guard = buf2.committed.lock().unwrap();
-            panic!("intentional poison");
-        });
-        let _ = h.join();
-        buf.append(SnapshotLine { spans: vec![] });
+        buf.set_lines(written.iter().copied().map(line).collect());
+        let mut watch = BufWatch::new(buf);
+        assert_eq!(watch.changed().unwrap().text(), expected);
+        assert!(watch.changed().is_none());
     }
 
     #[test]
@@ -2231,5 +2269,36 @@ mod tests {
             retained.send(AgentEvent::Nudge),
             Err(AgentError::Channel)
         ));
+    }
+
+    #[test]
+    fn capped_ledger_sees_spend_from_every_child() {
+        let root = Arc::new(RunLedger::capped(0.01));
+        let run = RunLedger::child(&root);
+        let subagent = RunLedger::child(&run);
+
+        subagent.add(TokenUsage::default(), Some(0.004), None);
+        assert!(!run.exhausted());
+        subagent.add(TokenUsage::default(), Some(0.007), None);
+        assert!(run.exhausted() && subagent.exhausted() && root.exhausted());
+        assert!(!RunLedger::child(&Arc::default()).exhausted());
+    }
+
+    #[test]
+    fn unpriced_turns_never_exhaust_the_cap_and_warn_once() {
+        let root = Arc::new(RunLedger::capped(0.01));
+        let subagent = RunLedger::child(&root);
+        subagent.add(usage(FIRST_INPUT), None, None);
+
+        assert!(!root.exhausted());
+        assert!(root.warned_unpriced.load(Ordering::Relaxed));
+        assert!(!root.first_unpriced_turn_under_cap(None));
+    }
+
+    #[test_case(None, None ; "uncapped")]
+    #[test_case(Some(0.01), Some(FIRST_COST) ; "priced")]
+    fn only_an_unpriced_turn_under_a_cap_warns(cap: Option<f64>, cost: Option<f64>) {
+        let ledger = cap.map_or_else(RunLedger::default, RunLedger::capped);
+        assert!(!ledger.first_unpriced_turn_under_cap(cost));
     }
 }

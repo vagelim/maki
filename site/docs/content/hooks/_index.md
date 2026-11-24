@@ -186,17 +186,14 @@ call, and the first skip shows a warning naming every missing key.
 
 | Tool | A layer needs |
 | --- | --- |
-| declares a permission, like `bash` | that permission, `session_read` and `session_write` |
+| declares a permission, like `bash` (`run`) | that permission, `session_read` and `session_write` |
 | declares `permission = {}`, like `todo_write` | `session_read` and `session_write` |
-| leaves `permission` out, like `batch`, or is an MCP tool, ACP client tool or `tool_search` | every permission |
+| declares nothing, like `batch`, and any MCP tool, ACP client tool or `tool_search` | every permission except `agent` and `input` |
 
-The [Tools](/docs/tools/) page lists what each built-in declares.
-
-Leaving `permission` out does not mean a tool uses none. `batch`,
-`code_execution` and `task` declare nothing while invoking any other tool, so
-reading undeclared as free would hand a plugin everything. Undeclared costs the
-maximum instead. Only a tool that declares `permission = {}` is cheap, and its
-owner promises it reaches nothing past the conversation it runs in. See
+The [Tools](/docs/tools/) page lists what each built-in declares. A tool that
+declares nothing may still reach anything: `batch`, `code_execution` and `task`
+call other tools. A tool author who sets `permission = {}` promises the tool
+reaches nothing past the conversation. See
 [plugin permissions](/docs/lua-api/#plugin-permissions).
 
 **A layer may wait, within a window.** Chains are async, so a layer can read a
@@ -257,9 +254,9 @@ A bare `return` in a `tool.*` layer skips the tool's own layers too, which can
 switch off another plugin's block. Hand the tools you do not care about to
 `prev` instead.
 
-Each call charges the layer what that tool charges. A plugin granted only `run`
-has its `tool.*` layer run for `bash` and skipped for `read`, which declares no
-capability.
+Each call charges the layer what that tool charges. A plugin granted `run`,
+`session_read` and `session_write` has its `tool.*` layer run for `bash` and
+skipped for `read`, which declares `fs_read`.
 
 ## Agent slots
 
@@ -276,13 +273,14 @@ They follow the tool slot contract. `ctx` carries `session_id`, `task_id` (set
 inside a subagent), `model`, `context_size`, `context_window`, and
 `deadline_ms`.
 
-A layer on any of them needs every permission, because it steers what the agent
-does next. The chain gets 30 seconds, then the loop carries on without it.
+A layer on any of them needs `agent`, `session_read` and `session_write`,
+because every slot can hand it text the user or the model wrote, and steering
+the agent costs what sending a prompt does. A plugin without all three has its
+layer skipped. The chain gets 30 seconds, then the loop carries on without it.
 
-The verdict strings the host reads off the final value, `continue` and
-`instructions`, are one string shared by every layer, and only the last write
-survives. A layer that has something to say appends its own text to whatever is
-already there, and tolerates the field being absent:
+Layers share the same `defer`, `continue`, and `instructions` strings, so
+assigning one erases what another layer wrote. Append instead, and allow for
+`nil`:
 
 ```lua
 value.continue = (value.continue and value.continue .. "\n" or "") .. "Re-read PLAN.md."
@@ -308,6 +306,34 @@ maki.api.set_slot("agent.user_message", function(prev, msg, ctx)
 end)
 ```
 
+The session title uses what the user typed if the rewrite still contains it
+whole, as when a layer wraps context around it. Otherwise the title comes from
+the rewrite, so a redacted secret stays out of it.
+
+No slot rewrites the model's own replies. To watch them, listen to
+[`TurnComplete`](/docs/lua-api/#maki-api-create_autocmd). It fires once per
+model response, before that response's tool calls run, and `data.message`
+needs `session_read`:
+
+```lua
+maki.api.create_autocmd("TurnComplete", {
+  callback = function(ev)
+    local msg = ev.data.message
+    if not msg or ev.data.id then return end
+    for _, block in ipairs(msg.content) do
+      local text = block.text or block.thinking
+      if text and text:find("AKIA%u%u%u%u") then
+        maki.log.warn("a model reply holds an AWS key")
+      end
+    end
+  end,
+})
+```
+
+`data.id` is set on a subagent's response, so this handler watches only the
+main session. The message has the shape of a
+[`maki.session.messages`](/docs/lua-api/#maki-session-messages) entry.
+
 ### agent.stop
 
 `reason` is `"finished"` or `"max_tokens"`, and `last_message` is the text of
@@ -331,17 +357,29 @@ A run continues at most 3 times in a row, so a layer that always answers
 ### agent.compact.before
 
 `reason` is `"auto"` (the context crossed its threshold), `"overflow"` (the
-provider rejected the prompt as too long), or `"manual"` (`/compact`). `usable`
-is the token budget `context_size` is measured against. `request_instructions`
-is what the user typed after `/compact`.
+provider rejected the prompt as too long), `"manual"` (`/compact`), or
+`"requested"` (a plugin called
+[`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact)).
+`usable` is the token budget `context_size` is measured against.
+`request_instructions` is what the user typed after `/compact`, or the
+`instructions` the plugin passed.
 
 Return a table with any of:
 
 - `skip = true`: skip this compaction, same as `nil, reason`. An overflow
   cannot be skipped, because the run cannot go on without compacting.
+- `defer = text`: put off an automatic compaction by one turn. `text` becomes
+  the model's next message, so the model can save its state with tools before
+  the summary.
 - `instructions`: appended to the summary prompt, after the configured and
   requested ones.
 - `continue`: text appended to the message the agent resumes with.
+
+A granted `defer` wins over `skip`. Maki grants one defer between two
+compactions, so the next automatic compaction cannot be deferred again, even
+when the save turn ended the run. Maki ignores `defer` for the other three
+reasons, and when the window has no room left for the save turn. Subagents
+honor it too.
 
 ### agent.compact.prepare
 
@@ -494,12 +532,10 @@ end)
 -- render("hi") now returns "[HI]"
 ```
 
-`capability` is a list of permission names, and a layer needs all of them at
-once. An empty list is free for anyone. Leaving `capability` out charges every
-permission, which is what a tool declaring no capability charges: a slot that
-named no price has not promised its default exercises none, only that nobody
-asked. You can only name permissions your own plugin holds. `permission = {}` on
-a tool is the same declaration as `capability = {}` on a slot.
+`capability` is a list of permission names, and a layer needs all of them. An
+empty list is free for anyone. Leaving `capability` out charges every
+permission, because the owner made no promise about what its default does. You
+can only name permissions your own plugin holds.
 
 The rule is the one the `tool.*` slots use, and it is read the same way: every
 call re-reads what each layer's plugin holds, so a layer registered by a plugin

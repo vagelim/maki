@@ -5,9 +5,13 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
 use std::thread;
 
-use common::{Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_event, request_move};
+use common::{
+    Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_event, poll_until,
+    request_move,
+};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{AgentEvent, CancelToken, PermissionsConfig, SessionMailbox, ToolDoneEvent};
@@ -18,6 +22,8 @@ use maki_storage::id::MakiId;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::unbounded_channel;
 
 const PLUGIN: &str = "background_task_test";
 const GUARDED_PLUGIN: &str = "guarded_tool_test";
@@ -46,11 +52,19 @@ const NOT_RUNNING: &str = "no running background subagent with id";
 const INTERRUPT_OPEN: &str = "<parent-interrupt>";
 const INIT: &str = include_str!("../../plugins/task/init.lua");
 const RUNNER: &str = include_str!("../../plugins/task/runner.lua");
+const BATCH: &str = include_str!("../../plugins/batch/init.lua");
+const BATCH_PLUGIN: &str = "batch";
+const BATCH_TOOL: &str = "batch";
+const SECOND_NAME: &str = "check the logs";
+const LISTED_TASK: &str = "- task (task ";
+const NAMED_SECTION: &str = "## task (task ";
+const NESTED_STOPPED: &str = "Stopped. What it did so far arrives later as the result of task ";
 
 // Mirrors of the runtime's wording.
 const MOVED_AS_ASKED: &str = "Started in the background as asked";
 const AGENT_DENIED: &str = "permission denied: 'agent' not granted";
 const TIMED_OUT: &str = "timed out after";
+const UNATTENDED: &str = "no one can answer a permission prompt";
 const SUBAGENT_SELF_MOVE: &str =
     "background: a subagent's tool call only moves when the user moves it";
 const SUBAGENT_TASK_ID: &str = "toolu_subagent";
@@ -106,13 +120,12 @@ maki.api.register_tool({
 struct Host {
     reg: Arc<ToolRegistry>,
     host: PluginHost,
-    ui: flume::Receiver<UiAction>,
+    ui: UnboundedReceiver<UiAction>,
 }
 
 impl Host {
-    fn attached(reg: Arc<ToolRegistry>, host: PluginHost) -> Self {
-        host.ui_attachment().attach();
-        let ui = host.ui_action_rx();
+    fn attached(reg: Arc<ToolRegistry>, mut host: PluginHost) -> Self {
+        let ui = host.take_ui_action_rx().unwrap();
         Self { reg, host, ui }
     }
 
@@ -150,15 +163,15 @@ impl Host {
     }
 
     /// The final reply of the moved call, as its task tab gets it.
-    fn task_done(&self) -> ToolDoneEvent {
+    fn task_done(&mut self) -> ToolDoneEvent {
         self.task_dones(&[CALL_ID]).remove(0)
     }
 
     /// The final replies of {ids}, in that order, whichever ends first.
-    fn task_dones(&self, ids: &[&str]) -> Vec<ToolDoneEvent> {
+    fn task_dones(&mut self, ids: &[&str]) -> Vec<ToolDoneEvent> {
         let mut found: Vec<Option<ToolDoneEvent>> = ids.iter().map(|_| None).collect();
         while found.iter().any(Option::is_none) {
-            let envelope = next_task_event(&self.ui);
+            let envelope = next_task_event(&mut self.ui);
             if let (AgentEvent::ToolDone(done), None) = (envelope.event, envelope.subagent)
                 && let Some(slot) = ids.iter().position(|id| *id == done.id)
             {
@@ -169,9 +182,9 @@ impl Host {
     }
 
     /// Waits for the moved subagent to ask the user, failing if it ends first.
-    fn wait_permission_request(&self) {
+    fn wait_permission_request(&mut self) {
         loop {
-            let envelope = next_task_event(&self.ui);
+            let envelope = next_task_event(&mut self.ui);
             match (envelope.event, envelope.subagent) {
                 (AgentEvent::PermissionRequest { .. }, _) => return,
                 (AgentEvent::ToolDone(done), None) if done.id == CALL_ID => {
@@ -230,7 +243,7 @@ fn assert_refused(host: &Host, chat: MakiId, id: &str) {
 /// all means the call did not wait for its subagent.
 #[test]
 fn a_background_task_returns_a_receipt_and_its_reply_arrives_as_the_notice() {
-    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
@@ -258,7 +271,7 @@ fn a_background_task_returns_a_receipt_and_its_reply_arrives_as_the_notice() {
 /// the model's turn. The second task keeps waiting in the background.
 #[test]
 fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
-    let host = Host::task_with_slots(Arc::new(ToolRegistry::new()), 1);
+    let mut host = Host::task_with_slots(Arc::new(ToolRegistry::new()), 1);
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
@@ -271,7 +284,7 @@ fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
     parked.wait_started();
 
     let reg = Arc::clone(&host.reg);
-    let (receipt_tx, receipt_rx) = flume::bounded(1);
+    let (receipt_tx, receipt_rx) = sync_channel(1);
     let waiter = thread::spawn(move || {
         receipt_tx
             .send(exec(&reg, TASK_TOOL, task_input(), &second))
@@ -295,42 +308,58 @@ fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
     }
 }
 
-/// A ctx session has an answer channel, so the prompt reaches the user
-/// instead of being denied as nobody's to answer. The subagent dispatches
-/// through the global registry, so the tools live there.
-#[test]
-fn a_background_subagent_asks_for_permission_instead_of_being_denied() {
+/// A ctx session has its own answer channel, so its prompt reaches the user.
+/// One opened inside another subagent is denied instead, because the answer
+/// would go to the outer one. The subagent dispatches through the global
+/// registry, so the tools live there.
+#[test_case(false ; "top_level_session_asks_the_user")]
+#[test_case(true ; "nested_session_is_denied_as_unattended")]
+fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool) {
     let reg = Arc::clone(ToolRegistry::global_arc());
-    let host = Host::task(Arc::clone(&reg));
+    let mut host = Host::task(Arc::clone(&reg));
     host.host.load_source(GUARDED_PLUGIN, GUARDED_SRC).unwrap();
     let chat = Chat::live();
-    let parked = Parked::with_first_turn(
+    let project = TempDir::new().unwrap();
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, mut events) = call_ctx(&reg, chat.id, &run_token, CALL_ID);
+    // The rest of `Parked` drops here, and without a release sender no turn
+    // waits.
+    ctx.provider = Parked::with_first_turn(
         RESULT,
         Some(ContentBlock::tool_use(
             GUARDED_CALL_ID,
             GUARDED_TOOL,
             json!({ "target": "x" }),
         )),
-    );
-    parked.release.send(()).unwrap();
-    let project = TempDir::new().unwrap();
-    let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    )
+    .provider;
     ctx.permissions = Arc::new(PermissionManager::new(
         PermissionsConfig::default(),
         project.path().to_owned(),
         ProjectConfig::discover(project.path()),
         Arc::default(),
     ));
-    let (_answer_tx, answer_rx) = flume::unbounded::<String>();
+    let (_answer_tx, answer_rx) = unbounded_channel::<String>();
     ctx.user_response_rx = Some(Arc::new(tokio::sync::Mutex::new(answer_rx)));
+    if nested {
+        ctx.task_id = Some(Arc::from(SUBAGENT_TASK_ID));
+    }
 
-    assert!(exec(&reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+    let result = exec(&reg, TASK_TOOL, task_input(), &ctx);
 
-    host.wait_permission_request();
-    host.host.event_handle().cancel_plugin_session(CALL_ID);
-    host.task_done();
+    if nested {
+        let guarded = next_event(&mut events, |event| match event {
+            AgentEvent::ToolDone(done) if done.id == GUARDED_CALL_ID => Some(done),
+            _ => None,
+        });
+        let (reply, failed) = done_text(&guarded);
+        assert!(failed && reply.contains(UNATTENDED), "{reply}");
+    } else {
+        assert!(result.backgrounded);
+        host.wait_permission_request();
+        host.host.event_handle().cancel_plugin_session(CALL_ID);
+        host.task_done();
+    }
 }
 
 /// Moving itself makes the result wake the chat, the price of
@@ -338,7 +367,7 @@ fn a_background_subagent_asks_for_permission_instead_of_being_denied() {
 #[test_case(true ; "with_agent_it_moves")]
 #[test_case(false ; "without_agent_it_stays")]
 fn ctx_background_needs_the_agent_permission(agent: bool) {
-    let host = Host::mover(agent);
+    let mut host = Host::mover(agent);
     let chat = Chat::live();
     let (_run, run_token) = CancelToken::new();
     let (ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
@@ -439,7 +468,7 @@ fn ctx_background_without_a_seed_names_the_cause(session_up: bool, reason: &str)
 /// message as an interrupt from its parent once its current turn ends.
 #[test]
 fn a_message_reaches_a_running_background_task_at_its_next_turn() {
-    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
@@ -474,7 +503,7 @@ fn a_message_reaches_a_running_background_task_at_its_next_turn() {
 /// prompt.
 #[test]
 fn a_message_to_a_task_waiting_for_a_slot_rides_with_its_first_prompt() {
-    let host = Host::task_with_slots(Arc::new(ToolRegistry::new()), 1);
+    let mut host = Host::task_with_slots(Arc::new(ToolRegistry::new()), 1);
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
@@ -494,7 +523,7 @@ fn a_message_to_a_task_waiting_for_a_slot_rides_with_its_first_prompt() {
     parked.release.send(()).unwrap();
     parked.wait_started();
     parked.release.send(()).unwrap();
-    let turns: Vec<_> = parked.user_turns.drain().collect();
+    let turns: Vec<_> = parked.user_turns.try_iter().collect();
     assert_eq!(turns, [vec![PROMPT], vec![MESSAGE, PROMPT]]);
     host.task_dones(&[CALL_ID, SECOND_CALL_ID]);
 }
@@ -503,7 +532,7 @@ fn a_message_to_a_task_waiting_for_a_slot_rides_with_its_first_prompt() {
 /// and the same prompt goes on with the message.
 #[test]
 fn an_interrupt_cuts_a_background_tasks_turn_and_it_goes_on() {
-    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
@@ -533,7 +562,7 @@ fn an_interrupt_cuts_a_background_tasks_turn_and_it_goes_on() {
 /// queue for a prompt that is already unwinding.
 #[test]
 fn a_message_is_refused_by_a_task_the_user_just_stopped() {
-    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
@@ -574,7 +603,7 @@ fn a_message_is_refused_by_tasks_the_caller_cannot_reach() {
 /// `task_message` is not offered.
 #[test]
 fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports() {
-    let host = Host::task_with_opts(Arc::new(ToolRegistry::new()), false, DEFAULT_SLOTS);
+    let mut host = Host::task_with_opts(Arc::new(ToolRegistry::new()), false, DEFAULT_SLOTS);
     assert!(host.reg.get(MESSAGE_TOOL).is_none());
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
@@ -602,4 +631,81 @@ fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports()
 
     parked.release.send(()).unwrap();
     assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+}
+
+/// The model sent its background tasks out in one batch, and the batch moved
+/// as one call. The receipt lists each subagent's id. The batch's id reaches
+/// all of them, a subagent's own id reaches just that one, and stopping one
+/// leaves the rest and the batch running. Each result, early or in the final
+/// reply, names the id the receipt gave it.
+#[test]
+fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    host.host
+        .load_source_with_permissions(BATCH_PLUGIN, BATCH, PluginPermissions::trusted())
+        .unwrap();
+    let chat = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+    let tasks = [NAME, SECOND_NAME].map(|name| {
+        json!({
+            "tool": TASK_TOOL,
+            "parameters": { "description": name, "prompt": PROMPT, "background": true },
+        })
+    });
+
+    let result = exec(&host.reg, BATCH_TOOL, json!({ "tool_calls": tasks }), &ctx);
+
+    assert!(result.backgrounded);
+    let (receipt, _) = done_text(&result);
+    let ids: Vec<&str> = receipt
+        .lines()
+        .filter_map(|line| line.strip_prefix(LISTED_TASK)?.split_once(')'))
+        .map(|(id, _)| id)
+        .collect();
+    let [first, second] = ids[..] else {
+        panic!("the receipt lists both tasks:\n{receipt}");
+    };
+    for _ in &tasks {
+        parked.wait_started();
+    }
+
+    let (sent, failed) = message(&host, chat.id, CALL_ID, false);
+    assert!(
+        !failed && sent.contains(NAME) && sent.contains(SECOND_NAME),
+        "{sent}"
+    );
+    let mut agent = chat.seed.tool_context(CancelToken::none());
+    agent.mailbox = Some(chat.mailbox.clone());
+    assert_eq!(
+        done_text(&exec(&host.reg, STOP_TOOL, json!({ "id": second }), &agent)),
+        (format!("{NESTED_STOPPED}{second}."), false)
+    );
+    assert_refused(&host, chat.id, second);
+    let notices = poll_until("the stopped subagent never reported", || {
+        Some(chat.mailbox.claim_wake()).filter(|notices| !notices.is_empty())
+    });
+    let [notice] = &notices[..] else {
+        panic!("one part notice: {notices:?}");
+    };
+    let notice = notice.first_text_content().unwrap();
+    assert!(
+        notice.contains(second) && !notice.contains(CALL_ID),
+        "the part is named by the id the receipt gave it: {notice}"
+    );
+    assert_eq!(
+        message(&host, chat.id, first, false),
+        (QUEUED.to_owned(), false)
+    );
+
+    // Dropping the release sender lets every turn finish, however many the
+    // queued messages add.
+    drop(parked);
+    let (last, _) = done_text(&host.task_done());
+    assert!(
+        last.contains(&format!("{NAMED_SECTION}{first})")),
+        "the last subagent's section names its id: {last}"
+    );
 }

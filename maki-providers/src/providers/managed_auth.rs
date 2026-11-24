@@ -3,9 +3,9 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use maki_storage::StateDir;
-use maki_storage::auth::{OAuthTokens, load_tokens};
-use tokio::task::spawn_blocking;
+use arc_swap::ArcSwap;
+use maki_storage::auth::{OAuthTokens, load_tokens_async};
+use maki_storage::{StateDir, blocking, joined};
 use tracing::debug;
 
 use super::{ResolvedAuth, UNAUTHORIZED_STATUS, needs_refresh, refreshed_tokens};
@@ -23,13 +23,53 @@ pub(crate) struct OAuthFlow {
     pub on_dead_tokens: fn(),
 }
 
+/// Replaced as a whole, so nobody sees a bearer next to the tokens it was not
+/// built from.
+enum Held {
+    ApiKey(ResolvedAuth),
+    OAuth {
+        auth: ResolvedAuth,
+        tokens: OAuthTokens,
+    },
+}
+
+impl Held {
+    fn auth(&self) -> &ResolvedAuth {
+        match self {
+            Self::ApiKey(auth) | Self::OAuth { auth, .. } => auth,
+        }
+    }
+
+    fn tokens(&self) -> Option<&OAuthTokens> {
+        match self {
+            Self::ApiKey(_) => None,
+            Self::OAuth { tokens, .. } => Some(tokens),
+        }
+    }
+}
+
+impl From<ResolvedTokens> for Held {
+    fn from((auth, tokens): ResolvedTokens) -> Self {
+        match tokens {
+            Some(tokens) => Self::OAuth { auth, tokens },
+            None => Self::ApiKey(auth),
+        }
+    }
+}
+
+enum Source {
+    Stored {
+        held: Arc<ArcSwap<Held>>,
+        storage: StateDir,
+    },
+    /// Written by the Aperture or plugin route that owns it.
+    External(Arc<Mutex<ResolvedAuth>>),
+}
+
 pub(crate) struct ManagedAuth {
     flow: &'static OAuthFlow,
     provider: Arc<str>,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    /// The stored OAuth tokens `auth` was built from, `None` for an API key.
-    tokens: Arc<Mutex<Option<OAuthTokens>>>,
-    storage: Option<StateDir>,
+    source: Source,
 }
 
 impl ManagedAuth {
@@ -39,14 +79,19 @@ impl ManagedAuth {
 
     pub fn from_storage_for(flow: &'static OAuthFlow, provider: &str) -> Result<Self, AgentError> {
         let storage = StateDir::resolve()?;
-        let (resolved, tokens) = (flow.resolve)(&storage, provider)?;
-        Ok(Self {
+        let held = Held::from((flow.resolve)(&storage, provider)?);
+        Ok(Self::stored(flow, provider, held, storage))
+    }
+
+    fn stored(flow: &'static OAuthFlow, provider: &str, held: Held, storage: StateDir) -> Self {
+        Self {
             flow,
             provider: Arc::from(provider),
-            auth: Arc::new(Mutex::new(resolved)),
-            tokens: Arc::new(Mutex::new(tokens)),
-            storage: Some(storage),
-        })
+            source: Source::Stored {
+                held: Arc::new(ArcSwap::from_pointee(held)),
+                storage,
+            },
+        }
     }
 
     pub fn externally_managed(flow: &'static OAuthFlow, auth: Arc<Mutex<ResolvedAuth>>) -> Self {
@@ -61,9 +106,7 @@ impl ManagedAuth {
         Self {
             flow,
             provider: Arc::from(provider),
-            auth,
-            tokens: Arc::default(),
-            storage: None,
+            source: Source::External(auth),
         }
     }
 
@@ -72,36 +115,57 @@ impl ManagedAuth {
     }
 
     pub fn current(&self) -> ResolvedAuth {
-        self.auth.lock().unwrap().clone()
+        match &self.source {
+            Source::Stored { held, .. } => held.load().auth().clone(),
+            Source::External(auth) => auth.lock().unwrap().clone(),
+        }
     }
 
     #[cfg(test)]
     pub fn set_test_storage(&mut self, storage: StateDir) {
-        self.storage = Some(storage);
+        self.source = Source::Stored {
+            held: Arc::new(ArcSwap::from_pointee(Held::ApiKey(self.current()))),
+            storage,
+        };
     }
 
     pub fn storage(&self) -> Option<&StateDir> {
-        self.storage.as_ref()
+        match &self.source {
+            Source::Stored { storage, .. } => Some(storage),
+            Source::External(_) => None,
+        }
     }
 
-    pub fn is_oauth(&self) -> bool {
-        self.storage
-            .as_ref()
-            .is_some_and(|dir| load_tokens(dir, &self.provider).is_some())
+    /// The tokens `current` was built from, as of the last catch-up with the
+    /// stored ones.
+    pub fn held_tokens(&self) -> Option<OAuthTokens> {
+        match &self.source {
+            Source::Stored { held, .. } => held.load().tokens().cloned(),
+            Source::External(_) => None,
+        }
+    }
+
+    /// The tokens on disk now, which a peer may have rotated, cleared or
+    /// logged in since this process last looked.
+    pub async fn stored_tokens(&self) -> Option<OAuthTokens> {
+        let Source::Stored { storage, .. } = &self.source else {
+            return None;
+        };
+        load_tokens_async(storage, &self.provider).await
     }
 
     /// Installs the result inside a task of its own, so a dropped caller still
     /// leaves it in use.
     async fn refresh(&self) -> Result<(), AgentError> {
-        let storage = self.storage.clone().ok_or_else(|| AgentError::Config {
-            message: "OAuth refresh not available for externally-managed auth".into(),
-        })?;
-        let rejected = self.auth.lock().unwrap().access_token().map(str::to_owned);
-        let shared = Arc::clone(&self.auth);
-        let held = Arc::clone(&self.tokens);
-        let flow = self.flow;
+        let Source::Stored { held, storage } = &self.source else {
+            return Err(AgentError::Config {
+                message: "OAuth refresh not available for externally-managed auth".into(),
+            });
+        };
+        let rejected = held.load().auth().access_token().map(str::to_owned);
+        let (held, storage, flow) = (Arc::clone(held), storage.clone(), self.flow);
         let provider = Arc::clone(&self.provider);
-        tokio::spawn(async move {
+        joined(tokio::spawn(async move {
             match refreshed_tokens(
                 &storage,
                 &provider,
@@ -110,49 +174,52 @@ impl ManagedAuth {
             )
             .await
             {
-                Ok(fresh) => {
-                    *shared.lock().unwrap() = (flow.build_resolved)(&provider, &fresh)?;
-                    *held.lock().unwrap() = Some(fresh);
+                Ok(tokens) => {
+                    let auth = (flow.build_resolved)(&provider, &tokens)?;
+                    held.store(Arc::new(Held::OAuth { auth, tokens }));
                     Ok(())
                 }
                 Err(e) if e.is_retryable() => Err(e),
                 Err(e) => {
                     (flow.on_dead_tokens)();
-                    if let Ok((fallback, tokens)) = (flow.resolve)(&storage, &provider) {
-                        *shared.lock().unwrap() = fallback;
-                        *held.lock().unwrap() = tokens;
+                    if let Ok(fallback) = (flow.resolve)(&storage, &provider) {
+                        held.store(Arc::new(fallback.into()));
                     }
                     Err(e)
                 }
             }
-        })
-        .await??;
+        }))
+        .await?;
         debug!(provider = &*self.provider, "refreshed OAuth token");
         Ok(())
     }
 
     pub async fn refresh_if_oauth(&self) -> Result<(), AgentError> {
-        if self.is_oauth() {
+        if self.stored_tokens().await.is_some() {
             self.refresh().await
         } else {
             Ok(())
         }
     }
 
-    pub async fn refresh_if_stale(&self) -> Result<(), AgentError> {
-        let Some(storage) = self
-            .storage
-            .as_ref()
-            .filter(|dir| needs_refresh(dir, &self.provider, self.tokens.lock().unwrap().as_ref()))
-        else {
-            return Ok(());
+    /// Whether the provider is on OAuth tokens. Catches up with the stored
+    /// tokens first, when the held ones expired or a peer changed them.
+    pub async fn uses_oauth(&self) -> Result<bool, AgentError> {
+        let Source::Stored { held, storage } = &self.source else {
+            return Ok(false);
         };
-        match self.refresh().await {
-            Err(e) if !e.is_retryable() => (self.flow.resolve)(storage, &self.provider)
-                .map(drop)
-                .map_err(|e| AgentError::api(UNAUTHORIZED_STATUS, e.to_string())),
-            result => result,
+        let stored = self.stored_tokens().await;
+        if !needs_refresh(stored.as_ref(), held.load().tokens()) {
+            return Ok(stored.is_some());
         }
+        match self.refresh().await {
+            Err(e) if !e.is_retryable() => {
+                (self.flow.resolve)(storage, &self.provider)
+                    .map_err(|e| AgentError::api(UNAUTHORIZED_STATUS, e.to_string()))?;
+            }
+            result => result?,
+        }
+        Ok(self.stored_tokens().await.is_some())
     }
 
     pub async fn with_retry<T, F, Fut>(&self, f: F) -> Result<T, AgentError>
@@ -161,7 +228,9 @@ impl ManagedAuth {
         Fut: Future<Output = Result<T, AgentError>>,
     {
         let result = f().await;
-        if self.is_oauth() && matches!(&result, Err(e) if e.is_auth_error()) {
+        if result.as_ref().is_err_and(AgentError::is_auth_error)
+            && self.stored_tokens().await.is_some()
+        {
             match self.refresh().await {
                 Ok(()) => return f().await,
                 Err(e) if e.is_retryable() => return Err(e),
@@ -172,14 +241,13 @@ impl ManagedAuth {
     }
 
     pub async fn reload(&self) -> Result<(), AgentError> {
-        let Some(storage) = self.storage.clone() else {
+        let Source::Stored { held, storage } = &self.source else {
             return Ok(());
         };
-        let resolve = self.flow.resolve;
+        let (resolve, storage) = (self.flow.resolve, storage.clone());
         let provider = Arc::clone(&self.provider);
-        let (resolved, tokens) = spawn_blocking(move || resolve(&storage, &provider)).await??;
-        *self.auth.lock().unwrap() = resolved;
-        *self.tokens.lock().unwrap() = tokens;
+        let resolved = blocking(move || resolve(&storage, &provider)).await?;
+        held.store(Arc::new(resolved.into()));
         debug!(provider = &*self.provider, "reloaded auth from storage");
         Ok(())
     }
@@ -189,18 +257,20 @@ impl ManagedAuth {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use maki_storage::auth::save_tokens;
+    use maki_storage::auth::{load_tokens, save_tokens};
     use tempfile::TempDir;
 
     use super::*;
 
     const PROVIDER: &str = "managed-auth-test";
     const STORED: &str = "stored-access";
+    const REFRESHED: &str = "refreshed-access";
     const REFRESH_TOKEN: &str = "stored-refresh";
     const API_KEY: &str = "fallback-key";
     const ERROR_MESSAGE: &str = "refresh failed";
     const TRANSIENT_STATUS: u16 = 503;
-    const FAR_FUTURE: u64 = u64::MAX;
+    const REFRESHED_EXPIRES: u64 = u64::MAX;
+    const FAR_FUTURE: u64 = REFRESHED_EXPIRES - 1;
 
     static TRANSIENT_HOOK_RAN: AtomicBool = AtomicBool::new(false);
     static DEAD_HOOK_RAN: AtomicBool = AtomicBool::new(false);
@@ -223,6 +293,18 @@ mod tests {
         ..TRANSIENT_FLOW
     };
 
+    const REFRESHING_FLOW: OAuthFlow = OAuthFlow {
+        refresh_tokens: |tokens| {
+            let refreshed = OAuthTokens {
+                access: REFRESHED.into(),
+                expires: REFRESHED_EXPIRES,
+                ..tokens.clone()
+            };
+            Box::pin(async { Ok(refreshed) })
+        },
+        ..TRANSIENT_FLOW
+    };
+
     fn stored_auth(flow: &'static OAuthFlow) -> (TempDir, ManagedAuth) {
         let dir = TempDir::new().expect("temp dir");
         let storage = StateDir::from_path(dir.path().to_path_buf());
@@ -233,16 +315,9 @@ mod tests {
             account_id: None,
         };
         save_tokens(&storage, PROVIDER, &tokens).expect("save tokens");
-        let auth = ManagedAuth {
-            flow,
-            provider: Arc::from(PROVIDER),
-            auth: Arc::new(Mutex::new(
-                ResolvedAuth::bearer(PROVIDER, STORED).expect("auth"),
-            )),
-            tokens: Arc::new(Mutex::new(Some(tokens))),
-            storage: Some(storage),
-        };
-        (dir, auth)
+        let auth = ResolvedAuth::bearer(PROVIDER, STORED).expect("auth");
+        let held = Held::OAuth { auth, tokens };
+        (dir, ManagedAuth::stored(flow, PROVIDER, held, storage))
     }
 
     #[tokio::test]
@@ -275,16 +350,12 @@ mod tests {
             Arc::new(Mutex::new(ResolvedAuth::withheld())),
         );
         auth.set_test_storage(storage.clone());
-        assert!(auth.is_oauth());
+        assert!(auth.stored_tokens().await.is_some());
         auth.refresh().await.expect("adopt profile tokens");
         assert_eq!(auth.current().access_token(), Some(STORED));
         assert_eq!(
-            auth.tokens
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|tokens| tokens.access.as_str()),
-            Some(STORED),
+            auth.held_tokens().map(|tokens| tokens.access),
+            Some(STORED.into()),
         );
         tokens.access = RELOADED.into();
         save_tokens(&storage, PROFILE, &tokens).expect("save updated profile tokens");
@@ -299,7 +370,7 @@ mod tests {
         auth.refresh().await.expect_err("refresh should fail");
         assert!(DEAD_HOOK_RAN.load(Ordering::Relaxed));
         assert_eq!(auth.current().access_token(), Some(API_KEY));
-        assert!(auth.tokens.lock().unwrap().is_none());
+        assert!(auth.held_tokens().is_none());
     }
 
     #[tokio::test]
@@ -309,7 +380,32 @@ mod tests {
         assert!(error.is_retryable());
         assert!(!TRANSIENT_HOOK_RAN.load(Ordering::Relaxed));
         assert_eq!(auth.current().access_token(), Some(STORED));
-        assert!(auth.tokens.lock().unwrap().is_some());
-        assert!(auth.is_oauth());
+        assert!(auth.held_tokens().is_some());
+        assert!(auth.stored_tokens().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_installs_auth_and_tokens_together() {
+        let (_dir, auth) = stored_auth(&REFRESHING_FLOW);
+        auth.refresh().await.expect("refresh");
+        let stored = auth.stored_tokens().await.expect("stored tokens");
+        assert_eq!(stored.access, REFRESHED);
+        assert!(!needs_refresh(Some(&stored), auth.held_tokens().as_ref()));
+        assert_eq!(auth.current().access_token(), Some(REFRESHED));
+    }
+
+    #[tokio::test]
+    async fn fresh_stored_tokens_are_oauth() {
+        let (_dir, auth) = stored_auth(&TRANSIENT_FLOW);
+        assert!(auth.uses_oauth().await.expect("nothing to refresh"));
+    }
+
+    #[tokio::test]
+    async fn an_api_key_without_stored_tokens_is_not_oauth() {
+        let dir = TempDir::new().expect("temp dir");
+        let key = ResolvedAuth::bearer(PROVIDER, API_KEY).expect("auth");
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let auth = ManagedAuth::stored(&TRANSIENT_FLOW, PROVIDER, Held::ApiKey(key), storage);
+        assert!(!auth.uses_oauth().await.expect("nothing to refresh"));
     }
 }

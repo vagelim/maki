@@ -215,7 +215,7 @@ case("block_anchor_no_panic_short_content", function()
     "fn test() {",
     "fn test() {\n}",
   }) do
-    local result, err = fr.replace(content, search, "x", false)
+    local result = fr.replace(content, search, "x", false)
     eq(result, nil)
   end
 end)
@@ -358,6 +358,63 @@ case("replace_lines_range_replace_and_delete", function()
   has(e2, "out of range")
   local _, e3 = replace_lines(content, 3, 2, "x")
   has(e3, "out of range")
+end)
+
+local shift_note = require("edit_helpers").shift_note
+
+case("shift_note_says_how_far_the_lines_below_moved", function()
+  local content = "aaa\nbbb\nccc\nddd\n"
+  eq(shift_note(content, "aaa\nXXX\nYYY\nZZZ\nccc\nddd\n"), "lines after 2 shifted by +2")
+  eq(shift_note(content, "aaa\nddd\n"), "lines after 3 shifted by -2")
+  eq(shift_note(content, "TOP\naaa\nbbb\nccc\nddd\n"), "lines after 0 shifted by +1")
+  eq(shift_note("a\r\nb\r\nc\r\n", "a\r\nc\r\n"), "lines after 2 shifted by -1")
+end)
+
+case("shift_note_is_silent_when_no_line_below_moved", function()
+  local content = "aaa\nbbb\nccc\n"
+  eq(shift_note(content, "aaa\nXXX\nccc\n"), nil)
+  eq(shift_note(content, "aaa\nbbb\nccc\nddd\n"), nil)
+  eq(shift_note(content, "aaa\n"), nil)
+end)
+
+local STALE_MSG = "line numbers are stale"
+
+case("replace_lines_accepts_the_expected_first_line", function()
+  local content = "aaa\n  bbb\n\nddd\n"
+  eq(replace_lines(content, 2, 2, "XXX", "bbb"), "aaa\nXXX\n\nddd\n")
+  eq(replace_lines(content, 2, 2, "XXX", "\tbbb  "), "aaa\nXXX\n\nddd\n")
+  eq(replace_lines(content, 3, 3, "XXX", ""), "aaa\n  bbb\nXXX\nddd\n")
+end)
+
+case("replace_lines_accepts_a_line_as_read_cut_it", function()
+  local content = "aaa\n  a long line that read cut short\nccc\n"
+  eq(replace_lines(content, 2, 2, "XXX", "a long line..."), "aaa\nXXX\nccc\n")
+
+  local _, other_line = replace_lines(content, 1, 1, "XXX", "a long line...")
+  has(other_line, "at line 2")
+end)
+
+case("replace_lines_refuses_stale_line_numbers", function()
+  local content = "aaa\nbbb\nccc\nbbb\nddd\n"
+
+  local r1, shifted_down = replace_lines(content, 1, 1, "XXX", "bbb")
+  eq(r1, nil)
+  has(shifted_down, STALE_MSG)
+  has(shifted_down, 'line 1 is "aaa", not "bbb"')
+  has(shifted_down, "at line 2")
+
+  local _, nearest_wins = replace_lines(content, 5, 5, "XXX", "bbb")
+  has(nearest_wins, "at line 4")
+
+  local _, gone = replace_lines(content, 1, 1, "XXX", "zzz")
+  has(gone, STALE_MSG)
+  has(gone, "read the file again")
+
+  local _, blank = replace_lines("aaa\n\n", 1, 1, "XXX", "")
+  has(blank, "read the file again")
+
+  local _, range_first = replace_lines(content, 9, 9, "XXX", "bbb")
+  has(range_first, "out of range")
 end)
 
 case("replace_lines_insert_mode", function()

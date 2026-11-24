@@ -3,6 +3,7 @@
 //! things only the real views produce (gutters, command headers, truncation).
 
 use std::env::current_dir;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,11 +12,12 @@ use maki_agent::{AgentEvent, EventSender, SpanStyle};
 use maki_config::ToolOutputLines;
 use maki_highlight::highlight_code;
 use maki_lua::test_support::{fire_autocmd, runtime};
-use maki_lua::{PluginHost, RestoreReason, Split, UiAction};
+use maki_lua::{PluginHost, RestoreReason, Split, UiAction, WinCommand};
 use maki_providers::test_support::isolated_home;
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::sync::mpsc::unbounded_channel;
 
 const BASH_SRC: &str = include_str!("../../plugins/bash/init.lua");
 const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
@@ -44,6 +46,14 @@ const INDEX_VIEW_CAP: usize = 2;
 const READ_VIEW_CAP: usize = 5;
 const TODO_TOOL: &str = "todo_write";
 const TODO_ITEM: &str = "wire the panel";
+/// What a user's `init.lua` does with the action while a panel is shown: call
+/// it by name, and expect the `true` that says the key was consumed, with no
+/// error and no permission prompt.
+const TODO_TOGGLE_CALLER_SHOWN: &str = r#"
+local ok, err = maki.ui.action('todo_write.toggle')
+assert(err == nil, err)
+assert(ok == true, tostring(ok))
+"#;
 const SUBAGENT_TASK_ID: &str = "toolu_sub";
 const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
 
@@ -133,7 +143,7 @@ fn restore(
 
 fn run_restore(host: &PluginHost, item: maki_lua::RestoreItem) -> Restored {
     let handle = host.event_handle();
-    let (tx, rx) = flume::unbounded();
+    let (tx, mut rx) = unbounded_channel();
     handle.request_restore(item, maki_agent::EventSender::new(tx, 0));
     handle.wait_restore_complete_for_test();
     // The empty LoadSource drains the async gate, so spawned highlight tasks
@@ -143,7 +153,7 @@ fn run_restore(host: &PluginHost, item: maki_lua::RestoreItem) -> Restored {
         body: String::new(),
         header: String::new(),
     };
-    for env in rx.drain() {
+    for env in iter::from_fn(|| rx.try_recv().ok()) {
         match env.event {
             AgentEvent::ToolSnapshot { snapshot, .. } => out.body = snapshot.text(),
             AgentEvent::ToolHeaderSnapshot { snapshot, .. } => out.header = snapshot.text(),
@@ -171,7 +181,7 @@ fn read_restore_keeps_nearby_comment_colors_with_large_context(ending: &str) {
     host.load_source("read", READ_SRC).unwrap();
     let render = |path: &Path, offset: usize| {
         let handle = host.event_handle();
-        let (tx, rx) = flume::unbounded();
+        let (tx, mut rx) = unbounded_channel();
         handle.request_restore(
             restore_item(
                 "read",
@@ -184,8 +194,7 @@ fn read_restore_keeps_nearby_comment_colors_with_large_context(ending: &str) {
         );
         handle.wait_restore_complete_for_test();
         host.load_source("barrier", "").unwrap();
-        let snapshot = rx
-            .drain()
+        let snapshot = iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|env| match env.event {
                 AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot),
                 _ => None,
@@ -399,7 +408,7 @@ struct Live {
 }
 
 fn exec_live(host: &PluginHost, reg: &ToolRegistry, tool: &str, input: Value) -> Live {
-    let (tx, rx) = flume::unbounded();
+    let (tx, mut rx) = unbounded_channel();
     let event_tx = maki_agent::EventSender::new(tx, 0);
     let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
         &maki_agent::AgentMode::Build,
@@ -416,7 +425,7 @@ fn exec_live(host: &PluginHost, reg: &ToolRegistry, tool: &str, input: Value) ->
     let result = runtime().block_on(inv.execute(&ctx));
     host.load_source("live_barrier", "").unwrap();
     let mut body = String::new();
-    for env in rx.drain() {
+    for env in iter::from_fn(|| rx.try_recv().ok()) {
         if let AgentEvent::ToolSnapshot { snapshot, .. } = env.event {
             body = snapshot.text();
         }
@@ -553,12 +562,70 @@ fn todo_write_live_call_starts_folded() {
     assert!(!live.body.contains(TODO_ITEM), "list shown: {}", live.body);
 }
 
+#[test_case(json!({ "todos": [
+    { "content": TODO_ITEM, "status": "completed" },
+    { "content": "second", "status": "in_progress" },
+    { "content": "third", "status": "pending" },
+    { "content": "fourth", "status": "cancelled" },
+] }), "Todos updated: 1 completed, 1 in progress, 1 pending, 1 cancelled" ; "list")]
+#[test_case(json!({ "todos": [] }), "Todos cleared" ; "cleared")]
+fn todo_write_live_call_reports_the_result(input: Value, expected: &str) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+
+    assert_eq!(exec_live(&host, &reg, TODO_TOOL, input).output, expected);
+}
+
+/// This key handles hiding a shown panel when the caller's `init.lua` lacks permissions after a list is focused.
+#[test]
+fn todo_write_toggle_action_hides_a_shown_panel() {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.session_id = Some(session_ref());
+    let tool = &reg.get(TODO_TOOL).unwrap().tool;
+    runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
+
+    let sid = session_ref().id().to_string();
+    fire_autocmd(
+        &host.event_handle(),
+        "TaskFocusChanged",
+        json!({ "session_id": sid, "id": maki_agent::tools::MAIN_TASK_ID }),
+    );
+    host.load_source("barrier", "").unwrap();
+
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let mut cmd_rx = loop {
+        match ui.try_recv() {
+            Ok(UiAction::OpenWin { config, cmd_rx, .. }) if config.split == Split::Panel => {
+                break cmd_rx;
+            }
+            Ok(_) => {}
+            Err(_) => panic!("the toggle never had a panel to hide"),
+        }
+    };
+
+    host.load_source("global/init.lua", TODO_TOGGLE_CALLER_SHOWN)
+        .unwrap();
+
+    let last_visible = iter::from_fn(|| cmd_rx.try_recv().ok())
+        .filter(|cmd| matches!(cmd, WinCommand::SetVisible(_)))
+        .last();
+    assert!(
+        matches!(last_visible, Some(WinCommand::SetVisible(false))),
+        "panel was left shown",
+    );
+}
+
 /// A session load replays a transcript, so its restores run with the panel
 /// closed. Refilling per-session state here would pop the panel open on the
 /// next focus change, resurrecting a list the turn already finished.
 #[test]
 fn todo_load_restore_leaves_the_panel_closed() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(TODO_TOOL, TODO_SRC).unwrap();
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
     run_restore(
@@ -576,7 +643,8 @@ fn todo_load_restore_leaves_the_panel_closed() {
     );
     host.load_source("barrier", "").unwrap();
 
-    let opened = host.ui_action_rx().drain().any(
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let opened = iter::from_fn(|| ui.try_recv().ok()).any(
         |action| matches!(action, UiAction::OpenWin { config, .. } if config.split == Split::Panel),
     );
     assert!(!opened, "a load restore must not refill the panel");
@@ -588,9 +656,10 @@ fn todo_editor_updates_shared_list_and_rejects_stale_changes() {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    let sid = session_ref().id().to_string();
     host.load_source(
         "todo_editor_test",
-        r#"
+        &r#"
 local function event(name, data)
   maki.api.exec_autocmds(name, { data = data })
   return data
@@ -620,7 +689,8 @@ assert(invalid.error)
 event("TurnEnd", { session_id = sid })
 assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "user edit",
   "turn end must preserve a user edit")
-"#,
+"#
+        .replace(SESSION_ID, &sid),
     )
     .unwrap();
     let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
@@ -634,11 +704,15 @@ assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content 
             .unwrap()
             .execute(&ctx),
     );
-    result.output.expect("agent todo update failed");
+    let output = match result.output.expect("agent todo update failed") {
+        maki_agent::ToolOutput::Plain(s) | maki_agent::ToolOutput::Markdown(s) => s.text,
+        other => panic!("unexpected output: {other:?}"),
+    };
+    assert_eq!(output, "Todos updated: 1 completed");
 
     host.load_source(
         "todo_after_agent_update",
-        r#"
+        &r#"
 local sid, task = "01965087-4c71-7f00-8000-000000000000", "main"
 local function event(name, data)
   maki.api.exec_autocmds(name, { data = data })
@@ -669,7 +743,8 @@ event("TodoUpdate", {
 })
 event("SessionEnd", { session_id = sid })
 assert(#event("TodoRead", { session_id = sid, task_id = task }).items == 0)
-"#,
+"#
+        .replace(SESSION_ID, &sid),
     )
     .unwrap();
 }
@@ -681,7 +756,7 @@ assert(#event("TodoRead", { session_id = sid, task_id = task }).items == 0)
 fn todo_panel_opens_in_the_tab_of_each_writing_session() {
     let _home = isolated_home();
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source(TODO_TOOL, TODO_SRC).unwrap();
     let sessions = [MakiId::generate(), MakiId::generate()];
     let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
@@ -693,9 +768,8 @@ fn todo_panel_opens_in_the_tab_of_each_writing_session() {
         runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
     }
 
-    let owners: Vec<_> = host
-        .ui_action_rx()
-        .drain()
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let owners: Vec<_> = iter::from_fn(|| ui.try_recv().ok())
         .filter_map(|action| match action {
             UiAction::OpenWin {
                 session, config, ..

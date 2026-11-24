@@ -22,18 +22,19 @@ pub mod transport;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::future::pending;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use maki_config::ProjectConfig;
-use maki_providers::{ContentBlock, DEFER_LOADING_KEY, Message, Model};
+use maki_providers::{AgentError, ContentBlock, DEFER_LOADING_KEY, Message, Model, Role};
+use maki_storage::blocking;
 use rmcp::model::{Prompt, PromptArgument, Tool};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -43,7 +44,8 @@ use self::config::{
     ServerConfig, Transport, load_config, parse_server, transport_kind,
 };
 use self::error::McpError;
-use self::transport::{McpTransport, PromptMessage};
+use self::transport::{McpTransport, PromptMessage, PromptRole};
+use crate::McpPromptRef;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
 use crate::types::TextOutput;
@@ -70,6 +72,9 @@ const SEARCH_OVERFLOW_PREFIX: &str = "Also matched but not loaded: ";
 const SEARCH_HEADER_MODEL: (&str, &str) = ("Loaded", ", callable from your next message:");
 const SEARCH_HEADER_NESTED: (&str, &str) = ("Matched", ", callable here by name:");
 pub(crate) const SEARCH_EMPTY_QUERY: &str = "query must not be empty";
+pub const USAGE_PREFIX: &str = "Usage:";
+const PROMPT_ERROR_TOOL: &str = "mcp_prompt";
+const MCP_UNAVAILABLE: &str = "MCP not available";
 
 /// Convert internal qualified name (`server.tool`) to wire format (`server__tool`)
 /// for LLM provider APIs that reject dots in tool names.
@@ -185,7 +190,7 @@ impl ServerEntry {
                 true
             })
             .map(|info| McpToolDef {
-                qualified_name: intern(format!("{}{SEPARATOR}{}", self.name, info.name)),
+                qualified_name: Arc::from(format!("{}{SEPARATOR}{}", self.name, info.name)),
                 raw_name: info.name.into_owned(),
                 description: info.description.unwrap_or_default().into_owned(),
                 input_schema: Value::Object(Arc::unwrap_or_clone(info.input_schema)),
@@ -252,6 +257,74 @@ pub struct McpPromptArg {
     pub required: bool,
 }
 
+impl McpPromptInfo {
+    /// A prompt with no descriptions, for callers that only care about its
+    /// shape: {arguments} are `(name, required)` in declared order.
+    pub fn new(display_name: &str, qualified_name: &str, arguments: &[(&str, bool)]) -> Self {
+        Self {
+            display_name: display_name.into(),
+            qualified_name: qualified_name.into(),
+            description: String::new(),
+            arguments: arguments
+                .iter()
+                .map(|&(name, required)| McpPromptArg {
+                    name: name.into(),
+                    description: String::new(),
+                    required,
+                })
+                .collect(),
+        }
+    }
+
+    /// `Err` is the usage line naming each required argument {args} left out.
+    pub fn resolve(&self, args: &str) -> Result<McpPromptRef, String> {
+        let arguments = self.parse_args(args);
+        let missing: Vec<_> = self
+            .arguments
+            .iter()
+            .filter(|a| a.required && !arguments.contains_key(&a.name))
+            .map(|a| format!("<{}>", a.name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "{USAGE_PREFIX} /{} {}",
+                self.display_name,
+                missing.join(" ")
+            ));
+        }
+        Ok(McpPromptRef {
+            qualified_name: self.qualified_name.clone(),
+            arguments,
+        })
+    }
+
+    /// One word per argument in declared order, and the last one takes the
+    /// rest, so a free-form final argument keeps its spaces.
+    fn parse_args(&self, args: &str) -> HashMap<String, String> {
+        let mut result = HashMap::new();
+        let mut remaining = args.trim();
+        if remaining.is_empty() || self.arguments.is_empty() {
+            return result;
+        }
+        let last_idx = self.arguments.len() - 1;
+        for (i, arg) in self.arguments.iter().enumerate() {
+            if remaining.is_empty() {
+                break;
+            }
+            if i == last_idx {
+                result.insert(arg.name.clone(), remaining.to_string());
+            } else if let Some((word, rest)) = remaining.split_once(char::is_whitespace) {
+                result.insert(arg.name.clone(), word.to_string());
+                remaining = rest.trim_start();
+            } else {
+                result.insert(arg.name.clone(), remaining.to_string());
+                break;
+            }
+        }
+        result
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct McpSnapshot {
     pub infos: Vec<McpServerInfo>,
@@ -300,7 +373,7 @@ pub enum McpCommand {
 
 #[derive(Clone)]
 pub struct McpHandle {
-    cmd_tx: flume::Sender<McpCommand>,
+    cmd_tx: UnboundedSender<McpCommand>,
     index: Arc<ArcSwap<ToolIndex>>,
     snapshot: Arc<ArcSwap<McpSnapshot>>,
     /// Never changes after startup, so it lives here instead of being
@@ -308,7 +381,7 @@ pub struct McpHandle {
     defer_tools: usize,
     /// Nothing is ever sent on it. `run` drops the sender once the first
     /// connect pass has published, and that disconnect is the signal.
-    ready_rx: flume::Receiver<Infallible>,
+    ready_rx: watch::Receiver<()>,
 }
 
 /// Who keeps a deferred definition out of the model's context until it is
@@ -630,7 +703,7 @@ fn loadable(d: &ToolDescriptor, deferral: ToolDeferral) -> bool {
 
 impl McpHandle {
     pub fn send(&self, cmd: McpCommand) {
-        if let Err(e) = self.cmd_tx.try_send(cmd) {
+        if let Err(e) = self.cmd_tx.send(cmd) {
             warn!(error = %e, "MCP command loop is gone");
         }
     }
@@ -639,7 +712,7 @@ impl McpHandle {
     /// before building a request's tool list, or an early prompt ships without
     /// the MCP tools.
     pub async fn ready(&self) {
-        let _ = self.ready_rx.recv_async().await;
+        let _ = self.ready_rx.clone().changed().await;
     }
 
     pub fn reader(&self) -> McpSnapshotReader {
@@ -647,7 +720,7 @@ impl McpHandle {
     }
 
     /// Where wire names (`server__tool`, what providers send) and internal names
-    /// (`server.tool`, what the index holds) meet. Returns the interned qualified
+    /// (`server.tool`, what the index holds) meet. Returns the index's qualified
     /// name every other MCP entry point takes, or `None` when no server publishes
     /// it. Deferred tools resolve too: hidden from the tool array is not the same
     /// as uncallable.
@@ -691,6 +764,34 @@ impl McpHandle {
         transport.get_prompt(&raw_name, arguments).await
     }
 
+    /// What `prompt` expands to, sent ahead of the user's message. A failure is
+    /// the run's error, as for any tool.
+    pub async fn prompt_preamble(
+        mcp: Option<&Self>,
+        prompt: &McpPromptRef,
+    ) -> Result<Vec<Message>, AgentError> {
+        let prompt_error = |message: String| AgentError::Tool {
+            tool: PROMPT_ERROR_TOOL.into(),
+            message,
+        };
+        let mcp = mcp.ok_or_else(|| prompt_error(MCP_UNAVAILABLE.into()))?;
+        let messages = mcp
+            .get_prompt(&prompt.qualified_name, &prompt.arguments)
+            .await
+            .map_err(|e| prompt_error(e.to_string()))?;
+        Ok(messages
+            .into_iter()
+            .map(|PromptMessage { role, text }| match role {
+                PromptRole::Assistant => Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text { text }],
+                    ..Default::default()
+                },
+                PromptRole::User => Message::user(text),
+            })
+            .collect())
+    }
+
     pub async fn shutdown(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.send(McpCommand::Shutdown { ack: ack_tx });
@@ -702,13 +803,13 @@ impl McpHandle {
     /// Handle whose command loop is whatever the caller does with `cmd_rx`,
     /// so a test can hold a `Shutdown` unacked and observe a wedged teardown.
     #[cfg(test)]
-    pub(crate) fn for_test(cmd_tx: flume::Sender<McpCommand>) -> Self {
+    pub(crate) fn for_test(cmd_tx: UnboundedSender<McpCommand>) -> Self {
         Self {
             cmd_tx,
             index: Arc::new(ArcSwap::from_pointee(ToolIndex::default())),
             snapshot: Arc::new(ArcSwap::from_pointee(McpSnapshot::default())),
             defer_tools: 0,
-            ready_rx: flume::bounded(0).1,
+            ready_rx: watch::channel(()).1,
         }
     }
 }
@@ -721,9 +822,7 @@ pub async fn start(
 ) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
-    let (config, config_errors) = spawn_blocking(move || load_config(&cwd, project_config))
-        .await
-        .expect("MCP config load panicked");
+    let (config, config_errors) = blocking(move || load_config(&cwd, project_config)).await;
     (start_with_config(config), config_errors)
 }
 
@@ -749,9 +848,7 @@ pub async fn start_with_extra(
 ) -> (Option<McpHandle>, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) =
-        spawn_blocking(move || load_config(&owned_cwd, project_config))
-            .await
-            .expect("MCP config load panicked");
+        blocking(move || load_config(&owned_cwd, project_config)).await;
     for (name, transport) in extra {
         match config.mcp.entry(name) {
             Entry::Vacant(slot) => {
@@ -778,8 +875,8 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
     let index: Arc<ArcSwap<ToolIndex>> = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
     publish(&inner, &index, &snapshot);
 
-    let (cmd_tx, cmd_rx) = flume::unbounded();
-    let (ready_tx, ready_rx) = flume::bounded(0);
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (ready_tx, ready_rx) = watch::channel(());
     let handle = McpHandle {
         cmd_tx,
         index: Arc::clone(&index),
@@ -807,10 +904,10 @@ async fn run(
     mut inner: McpManagerInner,
     index: Arc<ArcSwap<ToolIndex>>,
     snapshot: Arc<ArcSwap<McpSnapshot>>,
-    cmd_rx: flume::Receiver<McpCommand>,
-    ready_tx: flume::Sender<Infallible>,
+    mut cmd_rx: UnboundedReceiver<McpCommand>,
+    ready_tx: watch::Sender<()>,
 ) {
-    let (connected_tx, connected_rx) = flume::unbounded();
+    let (connected_tx, mut connected_rx) = unbounded_channel();
     // Held: dropping the set aborts a pending connect, which drops the
     // transport it owns and kills the child process group it just spawned.
     let connects = spawn_connects(&inner, connected_tx);
@@ -824,16 +921,13 @@ async fn run(
         let step = tokio::select! {
             biased;
             connected = async {
-                match connected_rx.recv_async().await {
-                    Ok((i, result)) => Step::Connected(i, result),
+                match connected_rx.recv().await {
+                    Some((i, result)) => Step::Connected(i, result),
                     // Every connect landed, so only commands wake us now.
-                    Err(_) => pending().await,
+                    None => pending().await,
                 }
             } => connected,
-            cmd = cmd_rx.recv_async() => match cmd {
-                Ok(cmd) => Step::Command(cmd),
-                Err(_) => Step::Closed,
-            },
+            cmd = cmd_rx.recv() => cmd.map_or(Step::Closed, Step::Command),
         };
 
         match step {
@@ -871,7 +965,7 @@ async fn run(
 
 /// Nothing left in `Connecting` means every server landed and the last publish
 /// already carried its tools, so waiters can go.
-fn release_ready(inner: &McpManagerInner, ready: &mut Option<flume::Sender<Infallible>>) {
+fn release_ready(inner: &McpManagerInner, ready: &mut Option<watch::Sender<()>>) {
     if ready.is_none()
         || inner
             .entries
@@ -899,7 +993,13 @@ async fn handle_toggle(inner: &mut McpManagerInner, server_name: &str, enabled: 
         .find(|e| e.name == server_name)
         .map(|e| e.origin.clone())
     {
-        spawn_persist_enabled(path, server_name.to_owned(), enabled);
+        let name = server_name.to_owned();
+        if let Err(e) = spawn_blocking(move || config::persist_enabled(&path, &name, enabled))
+            .await
+            .unwrap_or_else(|e| Err(McpError::Config(e.to_string())))
+        {
+            warn!(error = %e, server = %server_name, "failed to persist MCP toggle");
+        }
     }
 
     if enabled {
@@ -1069,7 +1169,7 @@ fn parse_entries(config: McpConfig) -> McpManagerInner {
 /// publishes a fast server's tools without waiting for the slowest.
 fn spawn_connects(
     inner: &McpManagerInner,
-    tx: flume::Sender<(usize, Result<StartResult, McpError>)>,
+    tx: UnboundedSender<(usize, Result<StartResult, McpError>)>,
 ) -> JoinSet<()> {
     inner
         .entries
@@ -1080,7 +1180,7 @@ fn spawn_connects(
         .map(|(i, config)| {
             let tx = tx.clone();
             async move {
-                let _ = tx.send_async((i, start_server(&config).await)).await;
+                let _ = tx.send((i, start_server(&config).await));
             }
         })
         .collect()
@@ -1196,6 +1296,8 @@ pub mod test_support {
 
     use arc_swap::ArcSwap;
     use serde_json::{Value, json};
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::watch;
 
     use std::collections::HashMap;
 
@@ -1240,11 +1342,11 @@ pub mod test_support {
         publish(&inner, &index, &snapshot);
         McpSession::new(
             McpHandle {
-                cmd_tx: flume::unbounded().0,
+                cmd_tx: unbounded_channel().0,
                 index,
                 snapshot,
                 defer_tools: 0,
-                ready_rx: flume::bounded(0).1,
+                ready_rx: watch::channel(()).1,
             },
             &[],
         )
@@ -1361,14 +1463,6 @@ fn tool_search_definition(deferred: &[&ToolDescriptor]) -> Value {
     })
 }
 
-fn spawn_persist_enabled(path: PathBuf, name: String, enabled: bool) {
-    spawn_blocking(move || {
-        if let Err(e) = config::persist_enabled(&path, &name, enabled) {
-            warn!(error = %e, server = %name, "failed to persist MCP toggle");
-        }
-    });
-}
-
 #[cfg(unix)]
 pub fn kill_process_groups(pids: &[u32]) {
     use crate::child_guard::sigkill_process_group;
@@ -1379,36 +1473,25 @@ pub fn kill_process_groups(pids: &[u32]) {
 #[cfg(not(unix))]
 pub fn kill_process_groups(_pids: &[u32]) {}
 
-/// Dedup cache for qualified MCP tool names. The set is bounded (finite per session)
-/// and `Arc<str>` means entries get freed when the cache drops, unlike the old `Box::leak`.
-fn intern(name: String) -> Arc<str> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<str>>>> = OnceLock::new();
-    let mut map = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get(&name) {
-        return Arc::clone(existing);
-    }
-    let arc: Arc<str> = Arc::from(name.as_str());
-    map.insert(name, Arc::clone(&arc));
-    arc
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport};
+    use config::{
+        DEFAULT_STARTUP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, RawHttpFields, RawServerConfig,
+        RawStdioFields, RawTransport,
+    };
     use maki_providers::Role;
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(unix)]
     use std::time::Instant;
     use test_case::test_case;
-    use tokio::sync::Mutex as AsyncMutex;
+    use tokio::sync::{Mutex as AsyncMutex, Notify};
+    use toml_edit::DocumentMut;
 
-    const DEFAULT_TIMEOUT_MS: u64 = 30_000;
     const MISSING_PROGRAM: &str = "/nonexistent/definitely-not-here";
     const MISSING_CA_FILE: &str = "/nonexistent/ca.pem";
+    const MCP_TOML: &str = "mcp.toml";
     const SERVER: &str = "srv";
     const CHALLENGE: &str = r#"Bearer resource_metadata="https://srv.example/.well-known""#;
 
@@ -1416,6 +1499,7 @@ mod tests {
         RawServerConfig {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT_MS,
             always_load: false,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
@@ -1448,18 +1532,15 @@ mod tests {
     /// RPC at a known point without polling.
     struct FakeTransport {
         shutdowns: AtomicUsize,
-        call_entered: flume::Sender<()>,
-        call_entered_rx: flume::Receiver<()>,
+        call_entered: Notify,
         call_gate: AsyncMutex<()>,
     }
 
     impl FakeTransport {
         fn new() -> Arc<Self> {
-            let (call_entered, call_entered_rx) = flume::bounded(1);
             Arc::new(Self {
                 shutdowns: AtomicUsize::new(0),
-                call_entered,
-                call_entered_rx,
+                call_entered: Notify::new(),
                 call_gate: AsyncMutex::new(()),
             })
         }
@@ -1476,7 +1557,7 @@ mod tests {
             _args: &'a Value,
         ) -> transport::BoxFuture<'a, Result<String, McpError>> {
             Box::pin(async move {
-                let _ = self.call_entered.try_send(());
+                self.call_entered.notify_one();
                 let _g = self.call_gate.lock().await;
                 Ok("ok".into())
             })
@@ -1495,7 +1576,7 @@ mod tests {
     }
 
     fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
-        let qualified = intern(format!("{name}{SEPARATOR}tool"));
+        let qualified = Arc::from(format!("{name}{SEPARATOR}tool"));
         ServerEntry {
             name: name.into(),
             config: None,
@@ -1517,6 +1598,7 @@ mod tests {
         ServerConfig {
             name: name.into(),
             timeout: Duration::from_secs(1),
+            startup_timeout: Duration::from_secs(1),
             always_load: false,
             transport: Transport::Stdio {
                 program: MISSING_PROGRAM.into(),
@@ -1544,11 +1626,11 @@ mod tests {
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
         publish(&inner, &index, &snapshot);
         let handle = McpHandle {
-            cmd_tx: flume::unbounded().0,
+            cmd_tx: unbounded_channel().0,
             index,
             snapshot,
             defer_tools,
-            ready_rx: flume::bounded(0).1,
+            ready_rx: watch::channel(()).1,
         };
         (inner, McpSession::new(handle, &[]))
     }
@@ -1787,7 +1869,7 @@ mod tests {
         let mut entry = fake_entry("srv", Arc::clone(&transport));
         entry.tools = (0..MAX_SEARCH_LOADS + 2)
             .map(|i| McpToolDef {
-                qualified_name: intern(format!("srv{SEPARATOR}tool-{i}")),
+                qualified_name: Arc::from(format!("srv{SEPARATOR}tool-{i}")),
                 raw_name: format!("tool-{i}"),
                 description: String::new(),
                 input_schema: json!({}),
@@ -1822,7 +1904,7 @@ mod tests {
 
     fn tool_def(server: &str, raw: &str, description: &str, schema: Value) -> McpToolDef {
         McpToolDef {
-            qualified_name: intern(format!("{server}{SEPARATOR}{raw}")),
+            qualified_name: Arc::from(format!("{server}{SEPARATOR}{raw}")),
             raw_name: raw.into(),
             description: description.into(),
             input_schema: schema,
@@ -2179,7 +2261,7 @@ mod tests {
     }
 
     /// `sleep` spawns fine and never answers `initialize`, so its connect only
-    /// ends on the request timeout, far past the shutdown one. Shutdown has to
+    /// ends on the startup timeout, far past the shutdown one. Shutdown has to
     /// preempt it, or quitting during startup hangs.
     #[cfg(unix)]
     #[tokio::test]
@@ -2212,8 +2294,10 @@ mod tests {
 
     #[tokio::test]
     async fn disable_purges_entry_and_published_view() {
+        let dir = tempfile::tempdir().unwrap();
         let t = FakeTransport::new();
         let (mut inner, handle) = setup(vec![fake_entry("srv", Arc::clone(&t) as _)]);
+        inner.entries[0].origin = dir.path().join(MCP_TOML);
 
         assert!(handle.resolve(TOOL_NAME).is_some());
         let mut tools = json!([]);
@@ -2244,13 +2328,12 @@ mod tests {
         let (mut inner, handle) = setup(vec![fake_entry("srv", Arc::clone(&t) as _)]);
 
         let held = t.call_gate.lock().await;
-        let entered = t.call_entered_rx.clone();
         let call_handle = {
             let handle = handle.clone();
             tokio::spawn(async move { handle.call_tool(TOOL_NAME, &json!({})).await.unwrap() })
         };
 
-        entered.recv_async().await.unwrap();
+        t.call_entered.notified().await;
         inner.generation += 1;
         publish(&inner, &handle.index, &handle.snapshot);
         assert_eq!(handle.snapshot.load().generation, 1);
@@ -2271,13 +2354,13 @@ mod tests {
         };
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
         let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
-        let (cmd_tx, cmd_rx) = flume::unbounded();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
         let loop_task = tokio::spawn(run(
             inner,
             Arc::clone(&index),
             Arc::clone(&snapshot),
             cmd_rx,
-            flume::bounded(0).0,
+            watch::channel(()).0,
         ));
 
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -2288,6 +2371,40 @@ mod tests {
         assert_eq!(t1.shutdowns(), 1);
         assert_eq!(t2.shutdowns(), 1);
         assert!(snapshot.load().infos.iter().all(|i| i.tool_count == 0));
+    }
+
+    #[tokio::test]
+    async fn toggles_persist_in_order_before_shutdown_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MCP_TOML);
+        let entries = ["a", "b"].map(|name| ServerEntry {
+            origin: path.clone(),
+            ..fake_entry(name, FakeTransport::new())
+        });
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let loop_task = tokio::spawn(run(
+            McpManagerInner {
+                entries: entries.into(),
+                generation: 0,
+            },
+            Arc::new(ArcSwap::from_pointee(ToolIndex::default())),
+            Arc::new(ArcSwap::from_pointee(McpSnapshot::default())),
+            cmd_rx,
+            watch::channel(()).0,
+        ));
+
+        for (server, enabled) in [("a", false), ("b", false), ("a", true)] {
+            let server = server.into();
+            cmd_tx.send(McpCommand::Toggle { server, enabled }).unwrap();
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        cmd_tx.send(McpCommand::Shutdown { ack: ack_tx }).unwrap();
+        ack_rx.await.unwrap();
+
+        let doc: DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(doc["mcp"]["a"]["enabled"].as_bool(), Some(true));
+        assert_eq!(doc["mcp"]["b"]["enabled"].as_bool(), Some(false));
+        loop_task.await.unwrap();
     }
 
     #[test]
@@ -2305,5 +2422,41 @@ mod tests {
         assert!(!is_valid_tool_name("tool!"));
         assert!(!is_valid_tool_name("*"));
         assert!(!is_valid_tool_name(&"a".repeat(65)));
+    }
+
+    const PROMPT_DISPLAY: &str = "srv:p";
+    const PROMPT_QUALIFIED: &str = "srv.p";
+    const ARG_A: &str = "a";
+    const ARG_B: &str = "b";
+    const ARG_C: &str = "c";
+
+    #[test_case(&[(ARG_A, false), (ARG_B, false)], "x  y z", &[(ARG_A, "x"), (ARG_B, "y z")] ; "last_takes_rest")]
+    #[test_case(&[(ARG_A, false), (ARG_B, false)], "x\ty", &[(ARG_A, "x"), (ARG_B, "y")] ; "tab_separates")]
+    #[test_case(&[(ARG_A, false), (ARG_B, false)], "  x  ", &[(ARG_A, "x")] ; "fewer_words_than_args")]
+    #[test_case(&[(ARG_A, false)], "", &[] ; "empty_args")]
+    #[test_case(&[], "ignored", &[] ; "prompt_without_args")]
+    fn resolve_fills_args_in_order(args: &[(&str, bool)], input: &str, expected: &[(&str, &str)]) {
+        let resolved = McpPromptInfo::new(PROMPT_DISPLAY, PROMPT_QUALIFIED, args)
+            .resolve(input)
+            .unwrap();
+        let expected: HashMap<String, String> = expected
+            .iter()
+            .map(|&(k, v)| (k.into(), v.into()))
+            .collect();
+        assert_eq!(resolved.arguments, expected);
+        assert_eq!(resolved.qualified_name, PROMPT_QUALIFIED);
+    }
+
+    #[test]
+    fn resolve_reports_missing_required_args() {
+        let prompt = McpPromptInfo::new(
+            PROMPT_DISPLAY,
+            PROMPT_QUALIFIED,
+            &[(ARG_A, true), (ARG_B, true), (ARG_C, false)],
+        );
+        assert_eq!(
+            prompt.resolve("x").unwrap_err(),
+            format!("{USAGE_PREFIX} /{PROMPT_DISPLAY} <{ARG_B}>")
+        );
     }
 }

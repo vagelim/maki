@@ -1,8 +1,8 @@
 //! Queue of work handed from the UI to the agent loop.
 //!
-//! Shutdown rides on `Drop`: when the last [`QueueSender`] goes away, flume
-//! closes the notify channel, so the receiver's `recv_notify` wakes with an
-//! `Err` and the agent loop falls out of its main loop on its own. That way
+//! Shutdown rides on `Drop`: when the last [`QueueSender`] goes away, the
+//! notify channel closes, so the loop's notify receiver wakes with `None`
+//! and the agent loop falls out of its main loop on its own. That way
 //! nobody needs a separate "please stop" flag, and callers can't forget to
 //! set it.
 
@@ -11,8 +11,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::{
-    AgentInput, AgentMode, EarlierInput, ExtractedCommand, ImageSource, InterruptSource,
+    AgentInput, AgentMode, CompactReason, EarlierInput, ExtractedCommand, ImageSource,
+    InterruptSource,
 };
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
@@ -77,6 +79,7 @@ impl QueuedInput {
 pub(crate) struct Compaction {
     pub(crate) run_id: u64,
     pub(crate) instructions: Option<String>,
+    pub(crate) reason: CompactReason,
     /// The session's workflow mode when it was asked for: the frame left
     /// behind must carry the tools the next run sends.
     pub(crate) workflow: bool,
@@ -164,23 +167,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone)]
 pub(crate) struct QueueSender {
     items: Items,
-    notify_tx: flume::Sender<()>,
+    notify_tx: Sender<()>,
 }
 
 pub(crate) struct QueueReceiver {
     items: Items,
-    notify_rx: flume::Receiver<()>,
 }
 
-pub(crate) fn queue() -> (QueueSender, QueueReceiver) {
-    let (notify_tx, notify_rx) = flume::bounded(1);
+pub(crate) fn queue() -> (QueueSender, QueueReceiver, Receiver<()>) {
+    let (notify_tx, notify_rx) = channel(1);
     let items: Items = Arc::new(Mutex::new(VecDeque::new()));
     (
         QueueSender {
             items: Arc::clone(&items),
             notify_tx,
         },
-        QueueReceiver { items, notify_rx },
+        QueueReceiver { items },
+        notify_rx,
     )
 }
 
@@ -262,16 +265,15 @@ impl QueueReceiver {
             publish();
         }
     }
-
-    pub(crate) async fn recv_notify(&self) -> Result<(), flume::RecvError> {
-        self.notify_rx.recv_async().await
-    }
 }
 
 impl InterruptSource for QueueReceiver {
     fn poll(&self) -> Option<ExtractedCommand> {
         Some(match self.pop_run()? {
-            QueueRun::Compact(compaction) => ExtractedCommand::Compact(compaction.instructions),
+            QueueRun::Compact(compaction) => ExtractedCommand::Compact {
+                instructions: compaction.instructions,
+                reason: compaction.reason,
+            },
             QueueRun::Messages(run) => {
                 ExtractedCommand::Interrupt(run.into_iter().map(|queued| queued.input).collect())
             }
@@ -364,6 +366,7 @@ mod tests {
         QueueItem::Compact(Compaction {
             run_id: 0,
             instructions: instructions.map(str::to_string),
+            reason: CompactReason::Manual,
             workflow: false,
         })
     }
@@ -387,7 +390,7 @@ mod tests {
     #[test_case(QueueItem::Message(QueuedInput { displayed: true, ..queued(FIRST, 0) }), false ; "displayed_message_hidden")]
     #[test_case(compact(None), true  ; "compact_visible")]
     fn panel_visibility(item: QueueItem, visible: bool) {
-        let (tx, _rx) = queue();
+        let (tx, _rx, _notify_rx) = queue();
         tx.push(item);
         let expected = usize::from(visible);
         assert_eq!(tx.panel_len(), expected);
@@ -396,7 +399,7 @@ mod tests {
 
     #[test]
     fn nonempty_queue_does_not_publish_drain() {
-        let (tx, rx) = queue();
+        let (tx, rx, _notify_rx) = queue();
         tx.push(message(FIRST));
         let called = Cell::new(false);
 
@@ -406,7 +409,7 @@ mod tests {
 
     #[test]
     fn drain_publication_is_serialized_with_push() {
-        let (tx, rx) = queue();
+        let (tx, rx, _notify_rx) = queue();
         let barrier = Arc::new(Barrier::new(2));
         let order = Arc::new(Mutex::new(Vec::new()));
         let worker_barrier = Arc::clone(&barrier);
@@ -434,7 +437,7 @@ mod tests {
     #[test_case(vec![plan_message(FIRST), message(SECOND)], vec![vec![FIRST], vec![SECOND]] ; "mode_change_splits_the_drain")]
     #[test_case(vec![message(FIRST), workflow_message(SECOND), message(THIRD)], vec![vec![FIRST], vec![SECOND], vec![THIRD]] ; "workflow_change_splits_the_drain")]
     fn pop_run_groups_the_queue_into_turns(items: Vec<QueueItem>, expected: Vec<Vec<&str>>) {
-        let (tx, rx) = queue();
+        let (tx, rx, _notify_rx) = queue();
         for item in items {
             tx.push(item);
         }
@@ -454,7 +457,7 @@ mod tests {
 
     #[test]
     fn poll_hands_the_whole_message_run_to_one_turn() {
-        let (tx, rx) = queue();
+        let (tx, rx, _notify_rx) = queue();
         for text in [FIRST, SECOND, THIRD] {
             tx.push(message(text));
         }
@@ -470,11 +473,11 @@ mod tests {
 
     #[test]
     fn poll_carries_compact_guidance() {
-        let (tx, rx) = queue();
+        let (tx, rx, _notify_rx) = queue();
         tx.push(compact(Some(GUIDANCE)));
 
         assert!(
-            matches!(rx.poll(), Some(ExtractedCommand::Compact(Some(extra))) if extra == GUIDANCE)
+            matches!(rx.poll(), Some(ExtractedCommand::Compact { instructions: Some(extra), .. }) if extra == GUIDANCE)
         );
     }
 

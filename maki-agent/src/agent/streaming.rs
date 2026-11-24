@@ -8,6 +8,8 @@ use maki_providers::{
 };
 use maki_storage::id::SessionRef;
 use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::sleep;
 use tracing::warn;
 
@@ -43,15 +45,18 @@ fn canonicalize_tool_names(message: &mut Message) {
     }
 }
 
+/// Returns the text the attempt streamed, or `None` when the server sent
+/// nothing back at all.
 async fn forward_provider_events(
-    prx: flume::Receiver<ProviderEvent>,
+    mut prx: UnboundedReceiver<ProviderEvent>,
     event_tx: &EventSender,
-) -> String {
-    let mut streamed = String::new();
-    while let Ok(pe) = prx.recv_async().await {
+) -> Option<String> {
+    let mut streamed: Option<String> = None;
+    while let Some(pe) = prx.recv().await {
+        let reply = streamed.get_or_insert_default();
         let ae = match pe {
             ProviderEvent::TextDelta { text } => {
-                streamed.push_str(&text);
+                reply.push_str(&text);
                 AgentEvent::TextDelta { text }
             }
             ProviderEvent::ThinkingDelta { text } => AgentEvent::ThinkingDelta { text },
@@ -82,7 +87,13 @@ async fn forward_provider_events(
 /// attempt's text (`stream_reset`), and history must agree with the view.
 #[derive(Debug)]
 pub(crate) enum StreamError {
-    Cancelled { streamed: String },
+    Cancelled {
+        streamed: String,
+    },
+    /// The server turned the body down before sending anything back. Only
+    /// then can the body be the cause. An error frame after the reply began
+    /// means the server took the body and failed later.
+    Refused(AgentError),
     Other(AgentError),
 }
 
@@ -96,7 +107,7 @@ impl From<StreamError> for AgentError {
     fn from(e: StreamError) -> Self {
         match e {
             StreamError::Cancelled { .. } => Self::Cancelled,
-            StreamError::Other(e) => e,
+            StreamError::Refused(e) | StreamError::Other(e) => e,
         }
     }
 }
@@ -232,7 +243,7 @@ pub(crate) async fn stream_with_retry(
         let fitted = model.with_turn_output(budget);
         let model = &fitted;
         let started = Instant::now();
-        let (ptx, prx) = flume::unbounded();
+        let (ptx, prx) = unbounded_channel();
         let forwarder = tokio::spawn({
             let event_tx = event_tx.clone();
             async move { forward_provider_events(prx, &event_tx).await }
@@ -255,10 +266,19 @@ pub(crate) async fn stream_with_retry(
                 }
                 return Ok(r);
             }
-            Err(AgentError::Cancelled) => return Err(StreamError::Cancelled { streamed }),
+            Err(AgentError::Cancelled) => {
+                return Err(StreamError::Cancelled {
+                    streamed: streamed.unwrap_or_default(),
+                });
+            }
             Err(e) => {
                 attempt += 1;
                 emit_api_error(model, &e, attempt, started.elapsed());
+                // Nothing below would retry a refused body or switch keys for
+                // it, so it can leave right here.
+                if streamed.is_none() && e.is_body_refused() {
+                    return Err(StreamError::Refused(e));
+                }
                 // Rotation is decided above anything `retry_kind()` says: a
                 // fresh key and a delay cure different problems. A 401 or a 403
                 // is dead for the key that produced it, fine for the next one,
@@ -379,6 +399,7 @@ fn error_description(error: &AgentError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::sync::Mutex;
 
     use maki_providers::{
@@ -386,6 +407,7 @@ mod tests {
     };
     use serde_json::json;
     use test_case::test_case;
+    use tokio::sync::mpsc::UnboundedSender;
 
     use super::*;
 
@@ -593,7 +615,7 @@ mod tests {
             messages: &'a [Message],
             system: &'a str,
             tools: &'a Value,
-            _: &'a flume::Sender<ProviderEvent>,
+            _: &'a UnboundedSender<ProviderEvent>,
             _: RequestOptions,
             _: Option<&'a SessionRef>,
         ) -> maki_providers::provider::BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -657,7 +679,7 @@ mod tests {
         gauge: Option<&mut ContextGauge>,
         retry: RetryPolicy,
     ) -> (Result<StreamResponse, StreamError>, Vec<AgentEvent>) {
-        let (tx, rx) = flume::unbounded();
+        let (tx, mut rx) = unbounded_channel();
         let result = stream_with_retry(
             StreamRequest {
                 provider,
@@ -677,7 +699,9 @@ mod tests {
         .await;
         (
             result,
-            rx.try_iter().map(|envelope| envelope.event).collect(),
+            iter::from_fn(|| rx.try_recv().ok())
+                .map(|envelope| envelope.event)
+                .collect(),
         )
     }
 
@@ -709,7 +733,7 @@ mod tests {
         };
         let (trigger, cancel) = CancelToken::new();
         trigger.cancel();
-        let (tx, _rx) = flume::unbounded();
+        let (tx, _rx) = unbounded_channel();
 
         let result = stream_with_retry(
             StreamRequest {
@@ -861,7 +885,7 @@ mod tests {
             _: &'a [Message],
             _: &'a str,
             _: &'a Value,
-            _: &'a flume::Sender<ProviderEvent>,
+            _: &'a UnboundedSender<ProviderEvent>,
             _: RequestOptions,
             _: Option<&'a SessionRef>,
         ) -> maki_providers::provider::BoxFuture<'a, Result<StreamResponse, AgentError>> {

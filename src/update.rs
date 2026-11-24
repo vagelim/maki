@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use maki_storage::paths::canonicalize_clean;
+use maki_storage::stdin;
 use maki_storage::version::{self, VersionError};
 use maki_storage::{StateDir, StorageError};
 
@@ -77,6 +78,9 @@ pub enum UpdateError {
 
     #[error("failed to check latest version: {0}")]
     VersionCheck(#[from] VersionError),
+
+    #[error("maki was installed through an external package manager and cannot {0} itself")]
+    Disabled(&'static str),
 }
 
 async fn fetch_script() -> Result<String, UpdateError> {
@@ -209,17 +213,20 @@ fn restore_backup(backup_path: &Path, exe_path: &Path) -> Result<(), UpdateError
     Ok(())
 }
 
-fn prompt_yes(install_dir: &Path) -> bool {
+async fn prompt_yes(install_dir: &Path) -> bool {
     eprint!(
         "Install to {} and run this script? [y/N] ",
         install_dir.display()
     );
     let _ = std::io::stderr().flush();
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input).is_ok() && input.trim().eq_ignore_ascii_case("y")
+    matches!(stdin::read_line().await, Ok(Some(answer)) if answer.trim().eq_ignore_ascii_case("y"))
 }
 
 pub async fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateError> {
+    if version::UPDATE_DISABLED {
+        return Err(UpdateError::Disabled("update"));
+    }
+
     let latest = version::fetch_latest().await?;
     if !version::is_newer(&latest, version::CURRENT) {
         println!("Already up to date (v{})", version::CURRENT);
@@ -252,7 +259,7 @@ pub async fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateErro
         println!("{}", maki_ui::highlight_ansi(INSTALLER.lang, &script));
     }
 
-    if !skip_confirm && !prompt_yes(&install_dir) {
+    if !skip_confirm && !prompt_yes(&install_dir).await {
         println!("Aborted.");
         return Ok(());
     }
@@ -270,6 +277,10 @@ pub async fn update(skip_confirm: bool, no_color: bool) -> Result<(), UpdateErro
 }
 
 pub fn rollback() -> Result<(), UpdateError> {
+    if version::UPDATE_DISABLED {
+        return Err(UpdateError::Disabled("roll back"));
+    }
+
     let exe_path = current_exe_resolved()?;
     let backup_path = backup_path()?;
 

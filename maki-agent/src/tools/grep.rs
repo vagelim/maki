@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, PoisonError};
 
 use crate::{GrepFileEntry, GrepLine, GrepMatchGroup};
 use grep_regex::RegexMatcher;
@@ -44,9 +44,24 @@ impl GrepParams {
     }
 }
 
+/// What `limit` cut. `files` counts every file that lost a group, including
+/// one that still shows some.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Omitted {
+    pub groups: usize,
+    pub files: usize,
+}
+
+#[derive(Debug)]
+pub struct GrepResults {
+    pub base: PathBuf,
+    /// Paths are relative to `base`.
+    pub entries: Vec<GrepFileEntry>,
+    pub omitted: Option<Omitted>,
+}
+
 /// Core grep logic. Blocking — caller must run on a thread pool.
-/// Returns `(base_path, entries)` where entries have paths relative to base.
-pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), String> {
+pub fn grep_search(params: GrepParams) -> Result<GrepResults, String> {
     let search_path = resolve_search_path(params.path.as_deref())?;
     let is_multiline = needs_multiline(&params.pattern);
     debug!(
@@ -90,18 +105,12 @@ pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), 
     };
     let has_context = params.context_before > 0 || params.context_after > 0;
     let max_line_bytes = params.max_line_bytes;
-    let results: Arc<Mutex<Vec<GrepFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
-    let base: Arc<Path> = Arc::from(base);
+    let results = Mutex::new(Vec::new());
 
     walker.build_parallel().run({
-        let results = Arc::clone(&results);
-        let matcher = Arc::new(matcher);
-        let base = Arc::clone(&base);
+        let (results, matcher) = (&results, &matcher);
         move || {
             let mut searcher = builder.build();
-            let matcher = Arc::clone(&matcher);
-            let results = Arc::clone(&results);
-            let base = Arc::clone(&base);
             Box::new(move |entry| {
                 let entry = match entry {
                     Ok(e) => e,
@@ -118,27 +127,25 @@ pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), 
                     max_line_bytes,
                     has_context,
                 };
-                let _ = searcher.search_path(&*matcher, &path, &mut sink);
+                let _ = searcher.search_path(matcher, &path, &mut sink);
 
                 if !groups.is_empty() {
                     let rel = path
-                        .strip_prefix(&*base)
+                        .strip_prefix(base)
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .into_owned();
-                    let mut guard = results.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(GrepFileEntry { path: rel, groups });
+                    results
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(GrepFileEntry { path: rel, groups });
                 }
                 WalkState::Continue
             })
         }
     });
 
-    let mut entries = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
-
-    if entries.is_empty() {
-        return Ok((base.to_path_buf(), entries));
-    }
+    let mut entries = results.into_inner().unwrap_or_else(PoisonError::into_inner);
 
     entries.sort_by_cached_key(|e| {
         (
@@ -147,15 +154,27 @@ pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), 
         )
     });
 
-    let mut total_groups = 0;
+    let mut kept = 0;
+    let mut omitted = Omitted {
+        groups: 0,
+        files: 0,
+    };
     for entry in &mut entries {
-        let remaining = params.limit.saturating_sub(total_groups);
-        entry.groups.truncate(remaining);
-        total_groups += entry.groups.len();
+        let keep = entry.groups.len().min(params.limit.saturating_sub(kept));
+        if keep < entry.groups.len() {
+            omitted.groups += entry.groups.len() - keep;
+            omitted.files += 1;
+        }
+        entry.groups.truncate(keep);
+        kept += keep;
     }
     entries.retain(|e| !e.groups.is_empty());
 
-    Ok((base.to_path_buf(), entries))
+    Ok(GrepResults {
+        base: base.to_path_buf(),
+        entries,
+        omitted: (omitted.groups > 0).then_some(omitted),
+    })
 }
 
 struct GrepSink<'a> {

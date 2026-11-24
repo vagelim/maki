@@ -4,9 +4,12 @@
 
 mod common;
 
+use maki_lua::test_support::wait_next;
 use std::collections::HashMap;
+use std::iter;
 use std::sync::Arc;
 use std::thread;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use common::{
     Chat as LiveChat, WAIT, call_ctx, done_result, exec, next_task_done, request_move, wait_movable,
@@ -18,6 +21,7 @@ use maki_lua::{MoveOutcome, PluginHost, RestoreItem, RestoreReason, UiAction};
 use maki_storage::id::MakiId;
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::sync::mpsc::unbounded_channel;
 
 const STOP_TOOL: &str = "task_stop";
 const PARK_TOOL: &str = "park";
@@ -131,25 +135,25 @@ fn park_and_move(
     id: &str,
     honor_cancel: bool,
 ) {
-    let (ctx, events) = call_ctx(reg, chat.id, &chat.run, id);
-    let (receipt_tx, receipt_rx) = flume::bounded(1);
+    let (ctx, mut events) = call_ctx(reg, chat.id, &chat.run, id);
+    let (receipt_tx, mut receipt_rx) = unbounded_channel();
     let reg = Arc::clone(reg);
     thread::spawn(move || {
         let input = json!({ "honor_cancel": honor_cancel });
         receipt_tx.send(exec(&reg, PARK_TOOL, input, &ctx)).unwrap();
     });
 
-    wait_movable(&events, id);
+    wait_movable(&mut events, id);
     assert_eq!(request_move(&host.event_handle(), id), MoveOutcome::Moved);
 
-    let receipt = receipt_rx.recv_timeout(WAIT).unwrap();
+    let receipt = wait_next(&mut receipt_rx, WAIT).unwrap();
     assert!(receipt.backgrounded);
     assert!(done_result(&receipt).unwrap().contains(RECEIPT));
 }
 
 /// The chat's notice for a task that ended on its own. The host sends it
 /// before the task tab's final reply, so that reply is the signal to look.
-fn next_notice(chat: &Chat, ui: &flume::Receiver<UiAction>) -> (String, bool) {
+fn next_notice(chat: &Chat, ui: &mut UnboundedReceiver<UiAction>) -> (String, bool) {
     next_task_done(ui);
     let mut woken = chat.mailbox.claim_wake();
     let woke = !woken.is_empty();
@@ -194,15 +198,14 @@ fn a_stopped_calls_output_passes_its_output_layers() {
 
 #[test]
 fn a_user_stop_reaches_the_cancel_hook_as_a_cancel() {
-    let (reg, host) = host();
-    host.ui_attachment().attach();
-    let ui = host.ui_action_rx();
+    let (reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
     let chat = chat();
     park_and_move(&reg, &host, &chat, FIRST_ID, true);
 
     host.event_handle().cancel_plugin_session(FIRST_ID);
 
-    let (notice, _) = next_notice(&chat, &ui);
+    let (notice, _) = next_notice(&chat, &mut ui);
     assert!(
         notice.contains(&format!("{PARTIAL_OUTPUT}: {CANCELLED_REASON}")),
         "{notice}"
@@ -211,16 +214,15 @@ fn a_user_stop_reaches_the_cancel_hook_as_a_cancel() {
 
 #[test]
 fn a_stop_that_times_out_still_delivers_the_late_result_quietly() {
-    let (reg, host) = host();
-    host.ui_attachment().attach();
-    let ui = host.ui_action_rx();
+    let (reg, mut host) = host();
+    let mut ui = host.take_ui_action_rx().unwrap();
     let chat = chat();
     park_and_move(&reg, &host, &chat, FIRST_ID, false);
 
     let output = stop(&reg, &chat, FIRST_ID).unwrap();
     assert!(output.contains(STOP_REQUESTED_FRAGMENT), "{output}");
 
-    let (notice, woke) = next_notice(&chat, &ui);
+    let (notice, woke) = next_notice(&chat, &mut ui);
     assert!(notice.contains(PARK_TOOL), "{notice}");
     assert!(notice.contains(FIRST_ID), "{notice}");
     assert!(!woke, "a stopped task must not wake the chat");
@@ -296,7 +298,7 @@ fn a_subagent_cannot_stop_a_task_its_chat_moved() {
 fn restore_shows_the_task_as_the_header(state: Option<Value>, expected: &str) {
     let (_reg, host) = host();
     let handle = host.event_handle();
-    let (tx, rx) = flume::unbounded();
+    let (tx, mut rx) = unbounded_channel();
     let item = RestoreItem {
         tool: Arc::from(STOP_TOOL),
         tool_use_id: "restore_id".to_owned(),
@@ -315,8 +317,7 @@ fn restore_shows_the_task_as_the_header(state: Option<Value>, expected: &str) {
     handle.request_restore(item, EventSender::new(tx, RUN_ID));
     handle.wait_restore_complete_for_test();
 
-    let header = rx
-        .drain()
+    let header = iter::from_fn(|| rx.try_recv().ok())
         .find_map(|env| match env.event {
             AgentEvent::ToolHeaderSnapshot { snapshot, .. } => Some(snapshot.text()),
             _ => None,

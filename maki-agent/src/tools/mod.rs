@@ -13,6 +13,7 @@ pub mod interpreter_bridge;
 pub mod registry;
 pub mod schema;
 
+use crate::Envelope;
 pub use deadline::Deadline;
 pub use file_access::{FileAccess, FileKey};
 pub use hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
@@ -21,6 +22,9 @@ pub use registry::{
     PermissionScopes, RegisteredTool, RegistryError, Tool, ToolAudience, ToolExecResult,
     ToolInvocation, ToolReach, ToolRegistry, ToolSource,
 };
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::unbounded_channel;
 
 use std::collections::HashMap;
 use std::env;
@@ -199,7 +203,7 @@ impl RequestTools {
     /// The one place a run's tool array is built. Host exclusions (a client
     /// that cannot service `question`) go through here and nowhere else, so
     /// the array and the filter always agree on them.
-    pub fn build(
+    pub async fn build(
         registry: &ToolRegistry,
         vars: &crate::template::Vars,
         model: &Model,
@@ -209,13 +213,14 @@ impl RequestTools {
         mcp: bool,
     ) -> Self {
         Self::build_with_background(registry, vars, model, config, excluded, workflow, mcp, true)
+            .await
     }
 
     /// [`Self::build`] for a session whose `background` is known: when it is
     /// off, tools and parameters that only exist to move a call to the
     /// background stay out of the array for the whole session.
     #[allow(clippy::too_many_arguments)]
-    pub fn build_with_background(
+    pub async fn build_with_background(
         registry: &ToolRegistry,
         vars: &crate::template::Vars,
         model: &Model,
@@ -232,13 +237,11 @@ impl RequestTools {
             workflow,
             mcp,
         };
+        let definitions = registry
+            .described_definitions(vars, &ctx, model.supports_tool_examples(), background)
+            .await;
         Self {
-            definitions: registry.definitions_with_background(
-                vars,
-                &ctx,
-                model.supports_tool_examples(),
-                background,
-            ),
+            definitions,
             filter: Arc::new(filter),
         }
     }
@@ -374,7 +377,7 @@ pub struct ToolContext {
     /// otel), so this is what tells their chats apart.
     pub task_id: Option<Arc<str>>,
     pub tool_use_id: Option<String>,
-    pub user_response_rx: Option<Arc<Mutex<flume::Receiver<String>>>>,
+    pub user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
     /// See [`crate::Agent::with_reauth`]. Carried here so a subagent session
     /// offers a re-login only where its parent does.
     pub reauth: bool,
@@ -415,7 +418,7 @@ pub struct ToolContext {
     /// Streams a dispatched child's live bufs and annotations back to its
     /// caller (`maki.agent.call_tool`). Never inherited: `to_tool_context`
     /// clears it, and each caller sets it for its own call only.
-    pub live_sink: Option<flume::Sender<ToolLive>>,
+    pub live_sink: Option<UnboundedSender<ToolLive>>,
     pub model_policy: Arc<ModelPolicy>,
 }
 
@@ -482,13 +485,12 @@ pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
     }
 }
 
-static CWD: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
 static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(maki_storage::paths::home);
 
 pub(crate) fn relative_path(path: &str) -> String {
     let p = Path::new(path);
-    if let Some(cwd) = CWD.as_deref()
-        && let Ok(rel) = p.strip_prefix(cwd)
+    if let Ok(cwd) = env::current_dir()
+        && let Ok(rel) = p.strip_prefix(&cwd)
     {
         return format_rel("", ".", rel);
     }
@@ -619,7 +621,7 @@ impl Provider for NullProvider {
         _: &'a [Message],
         _: &'a str,
         _: &'a Value,
-        _: &'a flume::Sender<ProviderEvent>,
+        _: &'a UnboundedSender<ProviderEvent>,
         _: RequestOptions,
         _: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
@@ -639,7 +641,7 @@ pub fn interpreter_ctx(
     cancel: CancelToken,
     permissions: Arc<PermissionManager>,
     file_access: Arc<FileAccess>,
-    user_response_rx: Option<Arc<Mutex<flume::Receiver<String>>>>,
+    user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
     registry: Arc<ToolRegistry>,
 ) -> ToolContext {
     static PROVIDER: LazyLock<Arc<dyn Provider>> = LazyLock::new(|| Arc::new(NullProvider));
@@ -687,7 +689,7 @@ pub fn interpreter_ctx(
 /// Minimal ToolContext for CLI one-shot tool execution (e.g. `maki index`).
 /// Allows everything, sends events to a dummy channel, uses no model.
 pub fn cli_tool_ctx() -> ToolContext {
-    let (tx, _rx) = flume::unbounded::<crate::Envelope>();
+    let (tx, _rx) = unbounded_channel::<Envelope>();
     let event_tx = crate::EventSender::new(tx, 0);
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     interpreter_ctx(
@@ -716,6 +718,7 @@ pub mod test_support {
     use arc_swap::ArcSwap;
     use maki_providers::Timeouts;
     use maki_storage::id::MakiId;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use crate::live_session::AgentSeed;
     use crate::{Envelope, EventSender, ModelSlot, ToolOutput};
@@ -844,7 +847,7 @@ pub mod test_support {
         let event_tx = match event_tx {
             Some(tx) => tx,
             None => {
-                fallback_tx = EventSender::new(flume::unbounded::<Envelope>().0, 0);
+                fallback_tx = EventSender::new(unbounded_channel::<Envelope>().0, 0);
                 &fallback_tx
             }
         };
@@ -889,7 +892,7 @@ pub mod test_support {
         mode: &AgentMode,
         permissions: Arc<PermissionManager>,
     ) -> ToolContext {
-        let (tx, _rx) = flume::unbounded::<crate::Envelope>();
+        let (tx, _rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
         let mut ctx = interpreter_ctx(
             mode,
@@ -1021,7 +1024,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"a.txt"));
         assert!(paths.contains(&"b.rs"));
@@ -1030,13 +1033,13 @@ mod tests {
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
         params.include = Some("*.rs".into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "b.rs");
 
         let mut params = grep::GrepParams::new("zzzznotfound".into());
         params.path = Some(dir_str);
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert!(entries.is_empty());
     }
 
@@ -1048,7 +1051,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("fn main".into());
         params.path = Some(file.to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "demo.rs");
     }
@@ -1069,7 +1072,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("(?s)foo.*\\n}".into());
         params.path = Some(dir.path().to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries.len(), 1);
         let lines = &entries[0].groups[0].lines;
         assert!(lines.iter().any(|l| l.text.contains("foo") && l.is_match));
@@ -1088,7 +1091,7 @@ mod tests {
         params.path = Some(dir.path().to_string_lossy().into());
         params.context_before = 1;
         params.context_after = 1;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries[0].groups.len(), 2);
 
         let g0 = &entries[0].groups[0].lines;
@@ -1118,7 +1121,7 @@ mod tests {
             let mut params = grep::GrepParams::new("needle".into());
             params.path = Some(path_str.clone());
             params.limit = 1000;
-            let (_, entries) = grep::grep_search(params).unwrap();
+            let entries = grep::grep_search(params).unwrap().entries;
 
             let flat: Vec<(String, usize, bool)> = entries
                 .iter()
@@ -1137,21 +1140,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grep_search_limit_truncates_groups_after_sort() {
+    #[test_case(10, 1, 3, Some((7, 7)) ; "drops_whole_files")]
+    #[test_case(1,  5, 3, Some((2, 1)) ; "cuts_inside_a_file")]
+    #[test_case(2,  2, 4, None         ; "exact_fit_omits_nothing")]
+    fn grep_search_limit_reports_what_it_cut(
+        files: u32,
+        hits_per_file: usize,
+        limit: usize,
+        expected: Option<(usize, usize)>,
+    ) {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
-        for i in 0..10u32 {
-            fs::write(root.join(format!("m_{i}.rs")), "hit\n").unwrap();
+        for i in 0..files {
+            fs::write(
+                root.join(format!("m_{i}.rs")),
+                "hit\n".repeat(hits_per_file),
+            )
+            .unwrap();
         }
 
         let mut params = grep::GrepParams::new("hit".into());
         params.path = Some(root.to_string_lossy().into());
-        params.limit = 3;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        params.limit = limit;
+        let results = grep::grep_search(params).unwrap();
 
-        let total_groups: usize = entries.iter().map(|e| e.groups.len()).sum();
-        assert_eq!(total_groups, 3);
+        let total_groups: usize = results.entries.iter().map(|e| e.groups.len()).sum();
+        assert_eq!(total_groups, limit);
+        assert_eq!(
+            results.omitted,
+            expected.map(|(groups, files)| grep::Omitted { groups, files })
+        );
     }
 
     #[test]

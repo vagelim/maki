@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flume::Sender;
+use maki_storage::blocking;
 use maki_storage::id::SessionRef;
-use reqwest::{Client, RequestBuilder};
+use reqwest::header::HeaderMap;
+use reqwest::{Client, Request};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
 use super::anthropic::shared;
@@ -102,6 +105,7 @@ const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 const RESPONSES_PATH: &str = "/responses";
 const MESSAGES_PATH: &str = "/v1/messages";
 const MODELS_PATH: &str = "/models";
+const CONVERSATION_AGENT: &str = "conversation-agent";
 
 /// Scales `/models` AI-credit prices (1 credit = $0.01) to USD per 1M tokens.
 const AIC_TO_USD_PER_MILLION: f64 = 10_000.0;
@@ -111,10 +115,19 @@ const NANO_AIU_PER_USD: f64 = 100_000_000_000.0;
 pub struct Copilot {
     client: Client,
     stream_timeout: Duration,
-    auth: Arc<Mutex<Option<CopilotAuth>>>,
-    resolved_auth: Option<Arc<Mutex<super::ResolvedAuth>>>,
+    credentials: Credentials,
     system_prefix: Option<String>,
-    models: Arc<Mutex<HashMap<String, CopilotModel>>>,
+    models: Mutex<HashMap<String, CopilotModel>>,
+}
+
+enum Credentials {
+    /// Discovered on the first request after construction or `reload_auth`,
+    /// which every agent respawn runs. The lock is held across the discovery,
+    /// so concurrent first requests share one.
+    Discovered(AsyncMutex<Option<Arc<CopilotSession>>>),
+    /// Read per request, since the plugin or Aperture route that owns the
+    /// cell can swap the token in it between calls.
+    Routed(Arc<Mutex<ResolvedAuth>>),
 }
 
 impl Copilot {
@@ -123,10 +136,9 @@ impl Copilot {
         Ok(Self {
             client: super::http_client(timeouts),
             stream_timeout: timeouts.stream,
-            auth: Arc::default(),
-            resolved_auth: None,
+            credentials: Credentials::Discovered(AsyncMutex::default()),
             system_prefix: None,
-            models: Arc::default(),
+            models: Mutex::default(),
         })
     }
 
@@ -137,10 +149,9 @@ impl Copilot {
         Self {
             client: super::http_client(timeouts),
             stream_timeout: timeouts.stream,
-            auth: Arc::default(),
-            resolved_auth: Some(auth),
+            credentials: Credentials::Routed(auth),
             system_prefix: None,
-            models: Arc::default(),
+            models: Mutex::default(),
         }
     }
 
@@ -149,25 +160,31 @@ impl Copilot {
         self
     }
 
-    async fn auth(&self) -> Result<CopilotAuth, AgentError> {
-        if let Some(auth) = &self.resolved_auth {
-            return copilot_auth_from_resolved(&auth.lock().unwrap());
+    async fn auth(&self) -> Result<Arc<CopilotSession>, AgentError> {
+        let cell = match &self.credentials {
+            Credentials::Routed(auth) => {
+                let CopilotAuth { token, endpoint } =
+                    copilot_auth_from_resolved(&auth.lock().unwrap())?;
+                let auth = blocking(move || RequestAuth::load(&token)).await?;
+                return Ok(Arc::new(auth.at(endpoint)));
+            }
+            Credentials::Discovered(cell) => cell,
+        };
+        let mut cell = cell.lock().await;
+        if let Some(auth) = cell.as_ref() {
+            return Ok(Arc::clone(auth));
         }
 
-        if let Some(auth) = self.auth.lock().unwrap().clone() {
-            return Ok(auth);
-        }
-
-        let creds = auth::load_token()?;
+        let (creds, auth) = blocking(|| {
+            let creds = auth::load_token()?;
+            let auth = RequestAuth::load(&creds.api_key)?;
+            Ok::<_, AgentError>((creds, auth))
+        })
+        .await?;
         let host = creds.host.as_deref().unwrap_or("github.com");
         let endpoint =
             discover_api_endpoint(&self.client, &creds.api_key, &auth::graphql_url(host)).await;
-        let auth = CopilotAuth {
-            token: creds.api_key,
-            endpoint,
-        };
-        *self.auth.lock().unwrap() = Some(auth.clone());
-        Ok(auth)
+        Ok(Arc::clone(cell.insert(Arc::new(auth.at(endpoint)))))
     }
 
     async fn model_endpoint(&self, model_id: &str) -> Result<Endpoint, AgentError> {
@@ -205,12 +222,9 @@ impl Copilot {
 
     async fn fetch_models(&self) -> Result<Vec<CopilotModel>, AgentError> {
         let auth = self.auth().await?;
-        let request = copilot_request(
-            self.client.get(format!("{}{MODELS_PATH}", auth.endpoint)),
-            &auth,
-            None,
-        )
-        .build()?;
+        let request = auth
+            .listing
+            .finish(self.client.get(format!("{}{MODELS_PATH}", auth.endpoint)))?;
         let body_text = super::send_request(&self.client, request, |response| async move {
             if !response.status().is_success() {
                 return Err(AgentError::from_response(response).await);
@@ -249,7 +263,7 @@ impl Copilot {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        event_tx: &Sender<ProviderEvent>,
+        event_tx: &UnboundedSender<ProviderEvent>,
     ) -> Result<StreamResponse, AgentError> {
         let auth = self.auth().await?;
         let wire_tools = openai_compat::convert_tools(tools);
@@ -264,15 +278,7 @@ impl Copilot {
             body["tools"] = wire_tools;
         }
 
-        let request = self
-            .build_post(
-                &auth,
-                CHAT_COMPLETIONS_PATH,
-                Some("conversation-agent"),
-                &body,
-            )?
-            .body(serde_json::to_vec(&body)?)
-            .build()?;
+        let request = self.build_post(&auth, CHAT_COMPLETIONS_PATH, &body, &[])?;
         super::ok_sse(&self.client, request, self.stream_timeout, |body| {
             openai_compat::parse_sse(body, event_tx, false)
         })
@@ -285,11 +291,18 @@ impl Copilot {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        event_tx: &Sender<ProviderEvent>,
+        event_tx: &UnboundedSender<ProviderEvent>,
         thinking: ThinkingConfig,
     ) -> Result<StreamResponse, AgentError> {
         let auth = self.auth().await?;
-        let mut body = responses::build_body(model, messages, system, tools);
+        let mut body = responses::build_body(
+            model,
+            messages,
+            system,
+            tools,
+            false,
+            responses::SystemChannel::DeveloperMessage,
+        );
         let reasoning_info = model_registry::provider_info::<CopilotModelInfo>(SLUG, &model.id)
             .or_else(|| {
                 self.models
@@ -307,15 +320,13 @@ impl Copilot {
                 &effort_dialect(&info),
             );
         }
-        let resolved =
-            super::ResolvedAuth::new(SLUG, copilot_headers(&auth, Some("conversation-agent")))?
-                .with_base_url(Some(auth.endpoint.clone()));
         responses::do_stream(
             &self.client,
             model,
+            &HeaderMap::new(),
             &body,
             event_tx,
-            &resolved,
+            &auth.turn,
             self.stream_timeout,
         )
         .await
@@ -327,39 +338,41 @@ impl Copilot {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        event_tx: &Sender<ProviderEvent>,
+        event_tx: &UnboundedSender<ProviderEvent>,
         thinking: ThinkingConfig,
     ) -> Result<StreamResponse, AgentError> {
         let auth = self.auth().await?;
         let body = messages_body(model, messages, system, tools, thinking);
-        let request = self
-            .build_post(&auth, MESSAGES_PATH, Some("conversation-agent"), &body)?
-            .header("anthropic-version", "2023-06-01")
-            .body(serde_json::to_vec(&body)?)
-            .build()?;
+        let request = self.build_post(
+            &auth,
+            MESSAGES_PATH,
+            &body,
+            &[("anthropic-version", super::anthropic::API_VERSION)],
+        )?;
         super::ok_sse(&self.client, request, self.stream_timeout, |body| {
             super::anthropic::parse_sse(body, event_tx)
         })
         .await
     }
 
+    /// A conversation turn: the JSON body under maki's headers and
+    /// `headers`, with the credentials and `[copilot.headers]` over them.
     fn build_post(
         &self,
-        auth: &CopilotAuth,
+        auth: &CopilotSession,
         path: &str,
-        interaction_type: Option<&str>,
         body: &Value,
-    ) -> Result<RequestBuilder, AgentError> {
-        debug!(
-            path,
-            body_bytes = serde_json::to_vec(body)?.len(),
-            "sending Copilot API request"
+        headers: &[(&str, &str)],
+    ) -> Result<Request, AgentError> {
+        let body = serde_json::to_vec(body)?;
+        debug!(path, body_bytes = body.len(), "sending Copilot API request");
+        let builder = headers.iter().fold(
+            self.client
+                .post(format!("{}{path}", auth.endpoint))
+                .header("content-type", "application/json"),
+            |builder, &(name, value)| builder.header(name, value),
         );
-        Ok(copilot_request(
-            self.client.post(format!("{}{path}", auth.endpoint)),
-            auth,
-            interaction_type,
-        ))
+        auth.turn.finish(builder.body(body))
     }
 }
 
@@ -376,10 +389,42 @@ pub(crate) fn copilot_usd(copilot_usage: &Value) -> Option<f64> {
         .map(|nano_aiu| nano_aiu / NANO_AIU_PER_USD)
 }
 
-#[derive(Clone)]
 struct CopilotAuth {
     token: String,
     endpoint: String,
+}
+
+/// The listing and the conversation-turn credentials, with `[copilot.headers]`
+/// over them.
+struct RequestAuth {
+    listing: ResolvedAuth,
+    turn: ResolvedAuth,
+}
+
+impl RequestAuth {
+    /// Reads `providers.toml`, so it runs on the blocking pool, and before
+    /// the endpoint discovery, so a broken `[copilot.headers]` fails without
+    /// that round trip.
+    fn load(token: &str) -> Result<Self, AgentError> {
+        Ok(Self {
+            listing: copilot_auth(token, None)?,
+            turn: copilot_auth(token, Some(CONVERSATION_AGENT))?,
+        })
+    }
+
+    fn at(self, endpoint: String) -> CopilotSession {
+        CopilotSession {
+            listing: self.listing,
+            turn: self.turn.with_base_url(Some(endpoint.clone())),
+            endpoint,
+        }
+    }
+}
+
+struct CopilotSession {
+    endpoint: String,
+    listing: ResolvedAuth,
+    turn: ResolvedAuth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,7 +715,6 @@ async fn try_discover_api_endpoint(
         .post(graphql_url)
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
-        .header("user-agent", super::user_agent())
         .body(serde_json::to_vec(&body)?)
         .build()?;
     let body_text = super::send_request(client, request, |response| async move {
@@ -690,33 +734,15 @@ async fn try_discover_api_endpoint(
         })
 }
 
-fn copilot_request(
-    builder: RequestBuilder,
-    auth: &CopilotAuth,
-    interaction_type: Option<&str>,
-) -> RequestBuilder {
-    let builder = builder
-        .header("authorization", format!("Bearer {}", auth.token))
-        .header("content-type", "application/json")
-        .header("editor-version", EDITOR_VERSION_HEADER)
-        .header("copilot-integration-id", INTEGRATION_ID_HEADER)
-        .header("x-github-api-version", API_VERSION_HEADER)
-        .header("user-agent", super::user_agent());
-
-    if let Some(interaction_type) = interaction_type {
-        builder
-            .header("x-initiator", "agent")
-            .header("x-interaction-type", interaction_type)
-            .header("openai-intent", interaction_type)
-    } else {
-        builder
-    }
+/// Every Copilot request's credentials and identity, with `[copilot.headers]`
+/// over them.
+fn copilot_auth(token: &str, interaction_type: Option<&str>) -> Result<ResolvedAuth, AgentError> {
+    ResolvedAuth::new(SLUG, copilot_headers(token, interaction_type))
 }
 
-fn copilot_headers(auth: &CopilotAuth, interaction_type: Option<&str>) -> Vec<(String, String)> {
+fn copilot_headers(token: &str, interaction_type: Option<&str>) -> Vec<(String, String)> {
     let mut headers = vec![
-        ("authorization".into(), format!("Bearer {}", auth.token)),
-        ("content-type".into(), "application/json".into()),
+        ("authorization".into(), format!("Bearer {token}")),
         ("editor-version".into(), EDITOR_VERSION_HEADER.into()),
         (
             "copilot-integration-id".into(),
@@ -736,10 +762,7 @@ fn copilot_headers(auth: &CopilotAuth, interaction_type: Option<&str>) -> Vec<(S
 
 fn copilot_auth_from_resolved(auth: &super::ResolvedAuth) -> Result<CopilotAuth, AgentError> {
     let token = auth
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, value)| value.strip_prefix("Bearer "))
+        .access_token()
         .map(str::to_owned)
         .ok_or_else(|| AgentError::Config {
             message: "dynamic Copilot provider missing Bearer authorization header".into(),
@@ -809,7 +832,7 @@ impl Provider for Copilot {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -850,7 +873,9 @@ impl Provider for Copilot {
 
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async {
-            *self.auth.lock().unwrap() = None;
+            if let Credentials::Discovered(cell) = &self.credentials {
+                *cell.lock().await = None;
+            }
             Ok(())
         })
     }
@@ -858,11 +883,18 @@ impl Provider for Copilot {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::env;
+
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
+    use tempfile::TempDir;
+
     use super::*;
     use crate::spec::ProviderRegistry;
-    use crate::test_support::{Canned, serve};
+    use crate::test_support::{Canned, Requests, isolated_home, serve};
     use crate::{ContentBlock, Role, TokenUsage};
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     const OPUS_CACHE_WRITE: f64 = 6.25;
     const HIDDEN_ONLY_CATALOG: &[Canned] = &[Canned::json(
@@ -872,6 +904,19 @@ mod tests {
     const CLAUDE_SPEC: &str = "copilot/claude-opus-5";
     const REPLY: &str = "reply";
     const SOL: &str = "gpt-6.1-sol";
+    const GPT_SPEC: &str = "copilot/gpt-5.4";
+    const JSON_CONTENT_TYPE: &str = "application/json";
+    const REJECTED: &[Canned] = &[Canned::json(400, r#"{"error":{"message":"rejected"}}"#)];
+    const TUNNEL_REFUSED: Canned = Canned::json(502, r#"{"error":{"message":"no tunnel"}}"#);
+    /// Two discoveries and three `/models` calls, each refused at its tunnel.
+    const REFUSED_TUNNELS: &[Canned] = &[TUNNEL_REFUSED; 5];
+    const CONNECT: &str = "CONNECT";
+    const GRAPHQL_TUNNEL: &str = "api.github.com:443";
+    const HTTPS_PROXY: &str = "https_proxy";
+    const NO_PROXY_VARS: [&str; 2] = ["no_proxy", "NO_PROXY"];
+    const TOKEN: &str = "ghu-test-discovery";
+    const GATEWAY_HEADER: &str = "x-gateway-key";
+    const UNSET_VAR_VALUE: &str = "${MAKI_TEST_COPILOT_UNSET}";
 
     #[test]
     fn endpoint_prefers_messages_then_responses_then_chat() {
@@ -914,20 +959,89 @@ mod tests {
         }
     }
 
+    /// The mock is the HTTPS proxy, so each discovery shows up as a tunnel
+    /// to the GraphQL host and nothing leaves the machine.
+    fn tunneled_copilot() -> (TempDir, Copilot, Requests) {
+        let home = isolated_home();
+        let (proxy, requests) = serve(REFUSED_TUNNELS);
+        // SAFETY: Nextest runs each test in its own process, and the mock's
+        // thread never reads the environment.
+        unsafe {
+            env::set_var(ENV_VAR, TOKEN);
+            env::set_var(HTTPS_PROXY, &proxy);
+            NO_PROXY_VARS.iter().for_each(|var| env::remove_var(var));
+        }
+        (home, Copilot::new(Timeouts::default()).unwrap(), requests)
+    }
+
+    fn discoveries(requests: &Requests) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == CONNECT && request.path == GRAPHQL_TUNNEL)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn discovers_once_until_reload_auth() {
+        let (_home, copilot, requests) = tunneled_copilot();
+
+        let _ = tokio::join!(copilot.fetch_models(), copilot.fetch_models());
+        assert_eq!(discoveries(&requests), 1);
+
+        copilot.reload_auth().await.unwrap();
+        let _ = copilot.fetch_models().await;
+        assert_eq!(discoveries(&requests), 2);
+    }
+
+    #[tokio::test]
+    async fn broken_config_headers_fail_before_discovery() {
+        let (_home, copilot, requests) = tunneled_copilot();
+        let mut config = ProvidersConfig::default();
+        let def = ProviderDef {
+            headers: BTreeMap::from([(GATEWAY_HEADER.into(), UNSET_VAR_VALUE.into())]),
+            ..ProviderDef::default()
+        };
+        config.upsert(SLUG.into(), def);
+        config.save().unwrap();
+
+        let result = copilot.fetch_models().await;
+        assert!(matches!(result, Err(AgentError::Config { .. })));
+        assert_eq!(discoveries(&requests), 0);
+    }
+
+    #[tokio::test]
+    async fn responses_request_sends_each_header_once() {
+        let (base_url, requests) = serve(REJECTED);
+        let resolved = ResolvedAuth::for_test(
+            Some(base_url),
+            copilot_headers(TOKEN, Some(CONVERSATION_AGENT)),
+        );
+        let model = Model::from_spec(GPT_SPEC).unwrap();
+        let (tx, _rx) = unbounded_channel();
+
+        let _ = responses::do_stream(
+            &Client::new(),
+            &model,
+            &HeaderMap::new(),
+            &json!({}),
+            &tx,
+            &resolved,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests[0].headers.values("content-type"),
+            [JSON_CONTENT_TYPE]
+        );
+    }
+
     #[test]
     fn requests_identify_integrator() {
-        let auth = CopilotAuth {
-            token: "token".into(),
-            endpoint: DEFAULT_API_ENDPOINT.into(),
-        };
-        let request = copilot_request(Client::new().get(DEFAULT_API_ENDPOINT), &auth, None)
-            .build()
-            .unwrap();
-        assert_eq!(
-            request.headers()["copilot-integration-id"],
-            INTEGRATION_ID_HEADER
-        );
-        assert!(copilot_headers(&auth, None).contains(&(
+        assert!(copilot_headers(TOKEN, None).contains(&(
             "copilot-integration-id".into(),
             INTEGRATION_ID_HEADER.into()
         )));
@@ -1188,6 +1302,7 @@ mod tests {
                 ContentBlock::Thinking {
                     thinking: "gpt reasoning summary".into(),
                     signature: None,
+                    reasoning_id: None,
                 },
                 ContentBlock::Text { text: REPLY.into() },
             ],

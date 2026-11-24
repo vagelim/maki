@@ -8,7 +8,6 @@
 //! `MakiId` canonical form.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
 use std::mem;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -16,7 +15,6 @@ use std::time::Instant;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
-use flume::Sender;
 use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
 use maki_agent::mcp;
 use maki_agent::permissions::{PermissionAnswer, PluginRuleStore, TaggedAnswer};
@@ -31,22 +29,27 @@ use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
-use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
+use maki_storage::stdin;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncWriteExt, stdout};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
+use crate::subagent_tasks::{SubagentTasks, TaskMessage};
 
 /// An accepted observation's line, such as a background result. It goes out
 /// live only, since the SDK has no history replay.
 pub(crate) const NOTICE_SUBTYPE: &str = "notice";
 const BACKGROUND_USAGE_SUBTYPE: &str = "background_usage";
+const RESULT_SUCCESS: &str = "success";
+const RESULT_ERROR_DURING_EXECUTION: &str = "error_during_execution";
+const RESULT_ERROR_MAX_BUDGET_USD: &str = "error_max_budget_usd";
 const TOOL_NAME_MAP: &[(&str, &str)] = &[
     ("bash", "Bash"),
     ("read", "Read"),
@@ -413,7 +416,7 @@ fn maki_to_claude_tool_name(name: &str) -> &str {
 #[derive(Clone)]
 struct SdkWriter {
     session_id: SessionRef,
-    out_tx: Sender<String>,
+    out_tx: UnboundedSender<String>,
 }
 
 impl SdkWriter {
@@ -457,7 +460,6 @@ pub struct SdkParams {
     /// The right to write [`Self::resumed`]'s session, taken when it was
     /// resolved and held for the whole run.
     pub claim: SessionClaim,
-    pub storage: StateDir,
     pub model: Model,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
@@ -474,20 +476,23 @@ pub struct SdkParams {
 
 /// Routes permission answers between stdin and the agent.
 ///
-/// Owning the outstanding ids *and* the answer channel is the point: an
+/// Owning the outstanding ids *and* their answer channels is the point: an
 /// unanswered request parks the agent forever, so a request may only be
 /// recorded while a source that could answer it exists.
 struct Permissions {
-    answer_tx: Sender<String>,
-    /// Wire request id to the agent-side ask it stands for. The agent only
-    /// accepts an answer naming the ask it is parked on, so the id it asked
-    /// with has to survive the round trip through stdin.
-    outstanding: HashMap<String, String>,
+    /// The main agent's channel. A subagent parks on its own, which its ask
+    /// carries instead.
+    answer_tx: UnboundedSender<String>,
+    /// Wire request id to the agent-side ask it stands for and the channel
+    /// parked on it. The agent only accepts an answer naming the ask it is
+    /// parked on, so the id it asked with has to survive the round trip
+    /// through stdin.
+    outstanding: HashMap<String, (String, UnboundedSender<String>)>,
     answerable: bool,
 }
 
 impl Permissions {
-    fn new(answer_tx: Sender<String>) -> Self {
+    fn new(answer_tx: UnboundedSender<String>) -> Self {
         Self {
             answer_tx,
             outstanding: HashMap::new(),
@@ -495,40 +500,43 @@ impl Permissions {
         }
     }
 
-    fn answer(&self, ask_id: &str, answer: PermissionAnswer) {
-        let _ = self
-            .answer_tx
-            .send(TaggedAnswer::new(ask_id, answer).encode());
+    fn answer(answer_tx: &UnboundedSender<String>, ask_id: &str, answer: PermissionAnswer) {
+        let _ = answer_tx.send(TaggedAnswer::new(ask_id, answer).encode());
     }
 
-    fn deny_unanswerable(&self, request_id: &str, ask_id: &str) {
+    fn deny_unanswerable(answer_tx: &UnboundedSender<String>, request_id: &str, ask_id: &str) {
         warn!(%request_id, %ask_id, "denying tool permission: stdin closed");
-        self.answer(ask_id, PermissionAnswer::Deny);
+        Self::answer(answer_tx, ask_id, PermissionAnswer::Deny);
     }
 
     /// Records an outstanding request against the ask it answers. `false` means
     /// nobody is left to answer it, so it was denied here and must not be put
     /// on the wire.
-    fn ask(&mut self, request_id: String, ask_id: String) -> bool {
+    fn ask(
+        &mut self,
+        request_id: String,
+        ask_id: String,
+        answer_tx: UnboundedSender<String>,
+    ) -> bool {
         if !self.answerable {
-            self.deny_unanswerable(&request_id, &ask_id);
+            Self::deny_unanswerable(&answer_tx, &request_id, &ask_id);
             return false;
         }
-        self.outstanding.insert(request_id, ask_id);
+        self.outstanding.insert(request_id, (ask_id, answer_tx));
         true
     }
 
     fn resolve(&mut self, request_id: &str, answer: PermissionAnswer) {
-        if let Some(ask_id) = self.outstanding.remove(request_id) {
-            self.answer(&ask_id, answer);
+        if let Some((ask_id, answer_tx)) = self.outstanding.remove(request_id) {
+            Self::answer(&answer_tx, &ask_id, answer);
         }
     }
 
     /// No further answers can arrive. Idempotent.
     fn close(&mut self) {
         self.answerable = false;
-        for (request_id, ask_id) in std::mem::take(&mut self.outstanding) {
-            self.deny_unanswerable(&request_id, &ask_id);
+        for (request_id, (ask_id, answer_tx)) in mem::take(&mut self.outstanding) {
+            Self::deny_unanswerable(&answer_tx, &request_id, &ask_id);
         }
     }
 }
@@ -549,7 +557,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         cli,
         resumed,
         claim,
-        storage,
         model,
         config,
         permissions_config,
@@ -586,7 +593,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         initial_wd: cwd.clone(),
         resumed,
         claim,
-        storage,
         yolo: permission_mode == PermissionMode::BypassPermissions,
         unattended: false,
         host_prompt: cli.host_prompt(),
@@ -597,13 +603,15 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         local_tools: Default::default(),
         background: BackgroundMode::from_wait(cli.background_wait()),
         stop: stop.clone(),
-    });
+    })
+    .await;
 
-    let (out_tx, out_rx) = flume::unbounded::<String>();
-    let writer_thread = std::thread::spawn(move || {
-        let mut stdout = io::stdout().lock();
-        while let Ok(line) = out_rx.recv() {
-            if writeln!(stdout, "{line}").and(stdout.flush()).is_err() {
+    let (out_tx, mut out_rx) = unbounded_channel::<String>();
+    let writer_task = tokio::spawn(async move {
+        let mut out = stdout();
+        while let Some(mut line) = out_rx.recv().await {
+            line.push('\n');
+            if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
                 break;
             }
         }
@@ -661,6 +669,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         include_partial_messages: cli.include_partial_messages,
         synth: StreamSynth::new(),
         tool_inputs: HashMap::new(),
+        tasks: SubagentTasks::new(maki_to_claude_tool_name),
         result_text: String::new(),
         reported: RunTotals::default(),
         run_id: None,
@@ -672,8 +681,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     .spawn(events);
 
     // Read on a blocking thread, so a stop does not wait for the next line.
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(next) = stop.race(lines.next_line()).await {
+    while let Ok(next) = stop.race(stdin::read_line()).await {
         let Some(line) = next.context("read stdin")? else {
             break;
         };
@@ -709,7 +717,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     defaults,
                     InputSource::Headless,
                 );
-                if handle.input_tx.send(input).is_err() {
+                if handle.input_tx.send(input.into()).is_err() {
                     break;
                 }
             }
@@ -776,7 +784,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
     // emits once it has answered every prompt stdin queued.
     let reported = pump.await.context("event pump")?;
     let track = headless::await_shutdown(task).await;
-    // Reaps session-owned plugin jobs before the writer thread joins: an
+    // Reaps session-owned plugin jobs before the writer task ends: an
     // orphan inheriting stdout would keep an orchestrator's read blocked
     // after maki exits.
     lua_handle
@@ -790,7 +798,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         warn!(error = %e, "failed to report background usage");
     }
     drop(writer);
-    let _ = writer_thread.join();
+    let _ = writer_task.await;
     Ok(interrupt)
 }
 
@@ -875,7 +883,7 @@ async fn handle_control_request(
             )
         }
         "interrupt" => {
-            let _ = handle.cancel_tx.try_send(());
+            let _ = handle.cancel_tx.send(());
             writer.emit_control_response(&cr.request_id, ok, None)
         }
         "set_permission_mode" => {
@@ -966,6 +974,7 @@ struct EventPump {
     include_partial_messages: bool,
     synth: StreamSynth,
     tool_inputs: HashMap<String, (String, Value)>,
+    tasks: SubagentTasks,
     result_text: String,
     /// What every result so far reported.
     reported: RunTotals,
@@ -985,16 +994,15 @@ impl EventPump {
                 // Folded in first, so a plugin handling `TurnEnd` finds the
                 // finished totals when it calls `maki.session.read()`.
                 self.snapshot.observe(&envelope);
-                maki_lua::agent_autocmd::dispatch(
-                    &self.lua_handle,
-                    &self.session_id,
-                    &envelope,
-                    envelope.subagent.is_some(),
-                );
+                maki_lua::agent_autocmd::dispatch(&self.lua_handle, &self.session_id, &envelope);
                 if let Err(e) = self.handle(envelope) {
                     warn!(error = %e, "sdk event pump stopped");
                     break;
                 }
+            }
+            let unended = self.tasks.finish();
+            if let Err(e) = self.emit_tasks(unended) {
+                warn!(error = %e, "sdk event pump could not end its subagent tasks");
             }
             self.reported
         })
@@ -1019,7 +1027,7 @@ impl EventPump {
 
     fn emit_turn_result(
         &mut self,
-        is_error: bool,
+        subtype: &'static str,
         result: String,
         num_turns: u32,
         totals: RunTotals,
@@ -1035,12 +1043,8 @@ impl EventPump {
         // Zero on an unpriced model, which is what its turns reported too.
         let total_cost_usd = totals.cost.unwrap_or_default();
         self.writer.emit(WireInner::Result(ResultPayload {
-            subtype: if is_error {
-                "error_during_execution"
-            } else {
-                "success"
-            },
-            is_error,
+            subtype,
+            is_error: subtype != RESULT_SUCCESS,
             duration_ms,
             duration_api_ms: duration_ms,
             num_turns,
@@ -1054,6 +1058,20 @@ impl EventPump {
     }
 
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
+        let task_messages = self.tasks.observe(&envelope);
+        self.emit_tasks(task_messages.before)?;
+        self.handle_event(&envelope)?;
+        self.emit_tasks(task_messages.after)
+    }
+
+    fn emit_tasks(&self, tasks: Vec<TaskMessage>) -> Result<()> {
+        tasks.into_iter().try_for_each(|task| {
+            self.writer
+                .emit_system(task.subtype(), serde_json::to_value(task)?)
+        })
+    }
+
+    fn handle_event(&mut self, envelope: &Envelope) -> Result<()> {
         // A woken turn has no prompt to time it from.
         if self.run_id.replace(envelope.run_id) != Some(envelope.run_id) {
             self.shared
@@ -1176,15 +1194,29 @@ impl EventPump {
                 }))?;
             }
             AgentEvent::PermissionRequest { id, tool, .. } => {
-                {
+                let answer_tx = {
                     let shared = self.shared.lock().unwrap();
+                    let answer_tx = match &envelope.subagent {
+                        Some(info) => {
+                            let Some(answer_tx) = info.answer_tx.clone() else {
+                                warn!(
+                                    subagent = info.name,
+                                    parent_tool_use_id = info.parent_tool_use_id,
+                                    tool_use_id = id,
+                                    "dropping subagent permission with no answer channel"
+                                );
+                                return Ok(());
+                            };
+                            answer_tx
+                        }
+                        None => shared.permissions.answer_tx.clone(),
+                    };
                     if shared.permission_mode == PermissionMode::BypassPermissions {
-                        shared
-                            .permissions
-                            .answer(id, PermissionAnswer::AllowSession);
+                        Permissions::answer(&answer_tx, id, PermissionAnswer::AllowSession);
                         return Ok(());
                     }
-                }
+                    answer_tx
+                };
 
                 let (tool_name, input) = self
                     .tool_inputs
@@ -1194,13 +1226,11 @@ impl EventPump {
 
                 self.request_counter += 1;
                 let req_id = format!("req_{}", self.request_counter);
-                if !self
-                    .shared
-                    .lock()
-                    .unwrap()
-                    .permissions
-                    .ask(req_id.clone(), id.clone())
-                {
+                if !self.shared.lock().unwrap().permissions.ask(
+                    req_id.clone(),
+                    id.clone(),
+                    answer_tx,
+                ) {
                     return Ok(());
                 }
 
@@ -1223,14 +1253,16 @@ impl EventPump {
                 reason,
                 ..
             } => {
-                // An interrupted run leaves a partial answer and a dropped one
-                // never ran, so neither is a success.
-                let is_error = match reason {
-                    DoneReason::Cancelled | DoneReason::Dropped => true,
+                // An interrupted run leaves a partial answer, a dropped one
+                // never ran and a spent budget cut the answer off, so none is
+                // a success.
+                let subtype = match reason {
+                    DoneReason::Cancelled | DoneReason::Dropped => RESULT_ERROR_DURING_EXECUTION,
+                    DoneReason::MaxBudget => RESULT_ERROR_MAX_BUDGET_USD,
                     DoneReason::EndTurn
                     | DoneReason::MaxTokens
                     | DoneReason::MaxTurns
-                    | DoneReason::Compact => false,
+                    | DoneReason::Compact => RESULT_SUCCESS,
                 };
                 let result = mem::take(&mut self.result_text);
                 let totals = RunTotals {
@@ -1238,12 +1270,12 @@ impl EventPump {
                     cost: *cost,
                     list_cost: *list_cost,
                 };
-                self.emit_turn_result(is_error, result, *num_turns, totals)?;
+                self.emit_turn_result(subtype, result, *num_turns, totals)?;
             }
             AgentEvent::Error {
                 message, totals, ..
             } => {
-                self.emit_turn_result(true, message.clone(), 0, *totals)?;
+                self.emit_turn_result(RESULT_ERROR_DURING_EXECUTION, message.clone(), 0, *totals)?;
             }
         }
         Ok(())
@@ -1274,12 +1306,13 @@ fn map_tool_names_in_content(content: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::time::Duration;
 
-    use flume::Receiver;
     use maki_agent::SubagentInfo;
     use maki_config::ToolKey;
     use test_case::test_case;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::*;
 
@@ -1675,6 +1708,11 @@ mod tests {
     const CONTROL_REQUEST_TYPE: &str = "control_request";
     const SYSTEM_TYPE: &str = "system";
     const RESULT_TYPE: &str = "result";
+    const USER_TYPE: &str = "user";
+    const TASK_STARTED: &str = "task_started";
+    const TASK_NOTIFICATION: &str = "task_notification";
+    const TASK_A: &str = "session-a";
+    const TASK_B: &str = "session-b";
     const NOTICE_LINE: &str = "Background agent finished: find auth";
     const CHILD_NOTICE_LINE: &str = "a child's own notice";
     const HOST_NOTICE: &str = "the prompt changed, so the cache starts over";
@@ -1705,9 +1743,9 @@ mod tests {
 
     fn test_pump(
         permission_mode: PermissionMode,
-        answer_tx: Sender<String>,
-    ) -> (EventPump, Receiver<String>) {
-        let (out_tx, out_rx) = flume::unbounded();
+        answer_tx: UnboundedSender<String>,
+    ) -> (EventPump, UnboundedReceiver<String>) {
+        let (out_tx, out_rx) = unbounded_channel();
         let session_id = SessionRef::from(maki_storage::id::MakiId::generate());
         let pump = EventPump {
             writer: SdkWriter {
@@ -1723,6 +1761,7 @@ mod tests {
             include_partial_messages: false,
             synth: StreamSynth::new(),
             tool_inputs: HashMap::new(),
+            tasks: SubagentTasks::new(maki_to_claude_tool_name),
             result_text: String::new(),
             reported: RunTotals::default(),
             run_id: None,
@@ -1754,7 +1793,7 @@ mod tests {
     async fn pump_ends_at_stream_close_with_a_retained_sender() {
         let (guard, events) = maki_agent::event_stream();
         let retained = guard.sender(0);
-        let (pump, out_rx) = test_pump(PermissionMode::Default, flume::unbounded().0);
+        let (pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
         let pump = pump.spawn(events);
 
         retained
@@ -1776,16 +1815,20 @@ mod tests {
     /// agent never ends the event stream the exit path waits on.
     #[test]
     fn closing_the_answer_source_denies_outstanding_and_later_requests() {
-        let (answer_tx, answer_rx) = flume::unbounded();
-        let mut permissions = Permissions::new(answer_tx);
+        let (answer_tx, mut answer_rx) = unbounded_channel();
+        let mut permissions = Permissions::new(answer_tx.clone());
 
-        assert!(permissions.ask(OUTSTANDING_REQ.to_owned(), TEST_TOOL_USE_ID.to_owned()));
+        assert!(permissions.ask(
+            OUTSTANDING_REQ.to_owned(),
+            TEST_TOOL_USE_ID.to_owned(),
+            answer_tx.clone()
+        ));
         assert!(answer_rx.is_empty());
 
         permissions.close();
         assert_eq!(answer_rx.try_recv(), Ok(tagged(PermissionAnswer::Deny)));
 
-        assert!(!permissions.ask(LATE_REQ.to_owned(), TEST_TOOL_USE_ID.to_owned()));
+        assert!(!permissions.ask(LATE_REQ.to_owned(), TEST_TOOL_USE_ID.to_owned(), answer_tx));
         assert_eq!(answer_rx.try_recv(), Ok(tagged(PermissionAnswer::Deny)));
 
         permissions.close();
@@ -1797,9 +1840,13 @@ mod tests {
     /// auto-answer it.
     #[test]
     fn only_requests_the_agent_waits_on_get_answered() {
-        let (answer_tx, answer_rx) = flume::unbounded();
-        let mut permissions = Permissions::new(answer_tx);
-        assert!(permissions.ask(OUTSTANDING_REQ.to_owned(), TEST_TOOL_USE_ID.to_owned()));
+        let (answer_tx, mut answer_rx) = unbounded_channel();
+        let mut permissions = Permissions::new(answer_tx.clone());
+        assert!(permissions.ask(
+            OUTSTANDING_REQ.to_owned(),
+            TEST_TOOL_USE_ID.to_owned(),
+            answer_tx
+        ));
 
         permissions.resolve(LATE_REQ, PermissionAnswer::AllowOnce);
         assert!(answer_rx.is_empty(), "{NO_ANSWER}");
@@ -1819,11 +1866,11 @@ mod tests {
     /// takes the one naming its ask.
     #[test]
     fn a_turn_result_keeps_requests_outstanding() {
-        let (answer_tx, answer_rx) = flume::unbounded();
+        let (answer_tx, mut answer_rx) = unbounded_channel();
         let (mut pump, _out_rx) = test_pump(PermissionMode::Default, answer_tx);
         pump.handle(permission_request()).unwrap();
 
-        pump.emit_turn_result(false, String::new(), 1, RunTotals::default())
+        pump.emit_turn_result(RESULT_SUCCESS, String::new(), 1, RunTotals::default())
             .unwrap();
         pump.shared
             .lock()
@@ -1843,8 +1890,8 @@ mod tests {
     /// the deny on exit) would land on whatever the agent asks next.
     #[test]
     fn bypass_answers_immediately_without_recording_or_emitting() {
-        let (answer_tx, answer_rx) = flume::unbounded();
-        let (mut pump, out_rx) = test_pump(PermissionMode::BypassPermissions, answer_tx);
+        let (answer_tx, mut answer_rx) = unbounded_channel();
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::BypassPermissions, answer_tx);
 
         pump.handle(permission_request()).unwrap();
 
@@ -1853,7 +1900,7 @@ mod tests {
             Ok(tagged(PermissionAnswer::AllowSession))
         );
         assert!(answer_rx.is_empty(), "{NO_ANSWER}");
-        assert!(out_rx.is_empty(), "{NO_CONTROL_REQUEST}");
+        assert!(out_rx.try_recv().is_err(), "{NO_CONTROL_REQUEST}");
         assert!(
             pump.shared
                 .lock()
@@ -1869,8 +1916,8 @@ mod tests {
     /// being asked parks the agent until exit.
     #[test]
     fn permission_request_reaches_the_wire_only_while_answerable() {
-        let (answer_tx, answer_rx) = flume::unbounded();
-        let (mut pump, out_rx) = test_pump(PermissionMode::Default, answer_tx);
+        let (answer_tx, mut answer_rx) = unbounded_channel();
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, answer_tx);
 
         pump.handle(permission_request()).unwrap();
 
@@ -1895,7 +1942,7 @@ mod tests {
         pump.handle(permission_request()).unwrap();
 
         assert_eq!(answer_rx.try_recv(), Ok(tagged(PermissionAnswer::Deny)));
-        assert!(out_rx.is_empty(), "{NO_CONTROL_REQUEST}");
+        assert!(out_rx.try_recv().is_err(), "{NO_CONTROL_REQUEST}");
     }
 
     fn top_level(event: AgentEvent) -> Envelope {
@@ -1906,12 +1953,54 @@ mod tests {
         }
     }
 
+    fn from_subagent(id: &str, event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                parent_tool_use_id: id.into(),
+                name: id.into(),
+                prompt: None,
+                model: None,
+                opts: None,
+                answer_tx: None,
+                control: Arc::default(),
+                parent_call: None,
+            }),
+            run_id: 0,
+        }
+    }
+
+    /// A subagent parks on its own channel, so an answer sent on the main
+    /// one never wakes it and the main agent drops it as a stray.
+    #[test_case(PermissionMode::BypassPermissions, PermissionAnswer::AllowSession ; "bypass")]
+    #[test_case(PermissionMode::Default, PermissionAnswer::AllowOnce ; "client_answer")]
+    fn subagent_permission_is_answered_on_its_own_channel(
+        permission_mode: PermissionMode,
+        answer: PermissionAnswer,
+    ) {
+        let (main_tx, main_rx) = unbounded_channel();
+        let (child_tx, mut child_rx) = unbounded_channel();
+        let (mut pump, _out_rx) = test_pump(permission_mode, main_tx);
+        let mut request = from_subagent(TASK_A, permission_request().event);
+        request.subagent.as_mut().unwrap().answer_tx = Some(child_tx);
+
+        pump.handle(request).unwrap();
+        pump.shared
+            .lock()
+            .unwrap()
+            .permissions
+            .resolve(OUTSTANDING_REQ, answer.clone());
+
+        assert_eq!(child_rx.try_recv(), Ok(tagged(answer)));
+        assert!(main_rx.is_empty(), "{NO_ANSWER}");
+    }
+
     /// Nothing reached the model, so a client reading `is_error` must not take
     /// the empty turn for an answer.
     #[test]
     fn a_dropped_prompt_is_an_error_with_its_reason() {
         const DROP_REASON: &str = "blocked by a plugin";
-        let (mut pump, out_rx) = test_pump(PermissionMode::Default, flume::unbounded().0);
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
 
         pump.handle(top_level(AgentEvent::Steered {
             kind: SteerKind::MessageDropped,
@@ -1934,11 +2023,33 @@ mod tests {
         assert_eq!(wire["result"], DROP_REASON);
     }
 
+    #[test_case(DoneReason::MaxBudget, RESULT_ERROR_MAX_BUDGET_USD, true ; "spent_budget")]
+    #[test_case(DoneReason::Cancelled, RESULT_ERROR_DURING_EXECUTION, true ; "cancelled")]
+    #[test_case(DoneReason::EndTurn, RESULT_SUCCESS, false ; "finished")]
+    fn a_run_result_names_why_it_ended(reason: DoneReason, subtype: &str, is_error: bool) {
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+
+        pump.handle(top_level(AgentEvent::Done {
+            usage: TokenUsage::default(),
+            cost: None,
+            list_cost: None,
+            context_size: 0,
+            context_window: 0,
+            num_turns: 1,
+            reason,
+        }))
+        .unwrap();
+
+        let wire: Value = serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(wire["subtype"], subtype);
+        assert_eq!(wire["is_error"], is_error);
+    }
+
     /// The SDK has no history replay, so the line goes out live as a system
     /// message. A host notice and a child's line stay out.
     #[test]
     fn an_accepted_notice_is_a_live_system_message() {
-        let (mut pump, out_rx) = test_pump(PermissionMode::Default, flume::unbounded().0);
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
 
         pump.handle(top_level(AgentEvent::ObservationLine {
             text: NOTICE_LINE.into(),
@@ -1951,25 +2062,15 @@ mod tests {
             text: HOST_NOTICE.into(),
         }))
         .unwrap();
-        pump.handle(Envelope {
-            event: AgentEvent::ObservationLine {
+        pump.handle(from_subagent(
+            NOTICE_CHILD,
+            AgentEvent::ObservationLine {
                 text: CHILD_NOTICE_LINE.into(),
                 detail: None,
                 markdown: false,
                 end: None,
             },
-            subagent: Some(SubagentInfo {
-                parent_tool_use_id: NOTICE_CHILD.into(),
-                name: NOTICE_CHILD.into(),
-                prompt: None,
-                model: None,
-                opts: None,
-                answer_tx: None,
-                control: Arc::default(),
-                parent_call: None,
-            }),
-            run_id: 0,
-        })
+        ))
         .unwrap();
         pump.handle(top_level(AgentEvent::Done {
             usage: TokenUsage::default(),
@@ -1982,9 +2083,9 @@ mod tests {
         }))
         .unwrap();
 
-        let wire: Vec<Value> = out_rx
-            .try_iter()
-            .map(|line| serde_json::from_str(&line).unwrap())
+        let wire: Vec<Value> = iter::from_fn(|| out_rx.try_recv().ok())
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .filter(|message| message["subtype"] != TASK_STARTED)
             .collect();
         assert_eq!(wire.len(), 2, "{wire:?}");
         assert_eq!(wire[0]["type"], SYSTEM_TYPE);
@@ -1995,6 +2096,50 @@ mod tests {
             pump.writer.session_id.to_string().as_str()
         );
         assert_eq!(wire[1]["type"], RESULT_TYPE);
+    }
+
+    /// Each wire line reads as (type or task subtype, the subagent it names).
+    #[test]
+    fn task_messages_frame_each_subagents_own_messages() {
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let results = || AgentEvent::ToolResultsSubmitted {
+            message: Box::default(),
+        };
+
+        pump.handle(top_level(results())).unwrap();
+        for id in [TASK_A, TASK_B, TASK_A] {
+            pump.handle(from_subagent(id, results())).unwrap();
+        }
+        pump.handle(top_level(AgentEvent::SubagentHistory {
+            tool_use_id: TASK_A.into(),
+            messages: Vec::new(),
+        }))
+        .unwrap();
+
+        let wire: Vec<(String, String)> = iter::from_fn(|| out_rx.try_recv().ok())
+            .map(|line| {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let label = message.get("subtype").unwrap_or(&message["type"]);
+                let task = message
+                    .get("task_id")
+                    .unwrap_or(&message["parent_tool_use_id"]);
+                (
+                    label.as_str().unwrap().to_owned(),
+                    task.as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let expected = [
+            (USER_TYPE, ""),
+            (TASK_STARTED, TASK_A),
+            (USER_TYPE, TASK_A),
+            (TASK_STARTED, TASK_B),
+            (USER_TYPE, TASK_B),
+            (USER_TYPE, TASK_A),
+            (TASK_NOTIFICATION, TASK_A),
+        ]
+        .map(|(label, task)| (label.to_owned(), task.to_owned()));
+        assert_eq!(wire, expected);
     }
 
     fn run_done(totals: RunTotals) -> AgentEvent {
@@ -2013,7 +2158,7 @@ mod tests {
     /// own first event.
     #[test]
     fn a_woken_turn_is_timed_from_its_own_start() {
-        let (mut pump, out_rx) = test_pump(PermissionMode::Default, flume::unbounded().0);
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
         pump.shared.lock().unwrap().turn_start = Instant::now().checked_sub(STALE_PROMPT_AGE);
 
         pump.handle(top_level(run_done(RunTotals::default())))
@@ -2025,8 +2170,7 @@ mod tests {
         })
         .unwrap();
 
-        let durations: Vec<u128> = out_rx
-            .try_iter()
+        let durations: Vec<u128> = iter::from_fn(|| out_rx.try_recv().ok())
             .map(|line| {
                 let result: Value = serde_json::from_str(&line).unwrap();
                 u128::from(result["duration_ms"].as_u64().unwrap())
@@ -2053,7 +2197,7 @@ mod tests {
         late_cost: f64,
         failed: bool,
     ) {
-        let (mut pump, out_rx) = test_pump(PermissionMode::Default, flume::unbounded().0);
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
         let tokens = |input| TokenUsage {
             input,
             ..Default::default()
@@ -2095,8 +2239,7 @@ mod tests {
             "{RESULT_BILLED}"
         );
 
-        let unreported: Vec<(u64, f64)> = out_rx
-            .try_iter()
+        let unreported: Vec<(u64, f64)> = iter::from_fn(|| out_rx.try_recv().ok())
             .map(|line| serde_json::from_str::<Value>(&line).unwrap())
             .filter(|message| {
                 message["type"] == SYSTEM_TYPE && message["subtype"] == BACKGROUND_USAGE_SUBTYPE

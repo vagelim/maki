@@ -6,8 +6,10 @@
 //! Validation errors are our own types with a single `Display` impl so the
 //! model never sees a raw serde message we did not write.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter, Write};
+use std::sync::{LazyLock, Mutex};
 
 use jsonrepair::{Options as RepairOpts, loads as repair_loads};
 use serde_json::{Value, json};
@@ -18,6 +20,12 @@ pub(crate) const PARAM_PREVIEW_MAX: usize = 120;
 const PREVIEW_SUFFIX: &str = "...";
 const JSON_ENCODED_ARRAY_HINT: &str = "Pass a JSON array, not a JSON-encoded string.";
 const JSON_ENCODED_OBJECT_HINT: &str = "Pass a JSON object, not a JSON-encoded string.";
+const ARRAY_MISSING_ITEMS: &str = "array schema missing items";
+
+/// Keyed by the schema's JSON text, not `Value` equality, which ignores key
+/// order, so a hit always hands the model the property order the plugin wrote.
+static SCHEMAS: LazyLock<Mutex<HashMap<String, &'static ParamSchema>>> =
+    LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamKind {
@@ -153,7 +161,7 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
             v
         }
         ParamSchema::OpenObject { description } => {
-            let mut v = json!({ "type": "object" });
+            let mut v = json!({ "type": "object", "additionalProperties": true });
             if !description.is_empty() {
                 v["description"] = json!(description);
             }
@@ -169,9 +177,17 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
     }
 }
 
-/// Leaks everything to get `&'static` lifetimes for `ParamSchema`.
-/// The leaked set is small and fixed per session, so this is fine.
+/// Leaks everything to get `&'static` lifetimes for `ParamSchema`. Each
+/// distinct schema leaks once and a `/reload` reuses it, so only an edited
+/// schema leaks again. A broken one is not cached and fails on every load.
 pub fn try_from_json(v: &Value) -> Result<&'static ParamSchema, String> {
+    match SCHEMAS.lock().unwrap().entry(v.to_string()) {
+        Entry::Occupied(cached) => Ok(*cached.get()),
+        Entry::Vacant(slot) => Ok(*slot.insert(build_schema(v)?)),
+    }
+}
+
+fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
     let description: &'static str = v
         .get("description")
         .and_then(|d| d.as_str())
@@ -216,8 +232,8 @@ pub fn try_from_json(v: &Value) -> Result<&'static ParamSchema, String> {
             description,
         },
         Some("array") => {
-            let items_val = v.get("items").ok_or("array schema missing items")?;
-            let items: &'static ParamSchema = try_from_json(items_val)?;
+            let items_val = v.get("items").ok_or(ARRAY_MISSING_ITEMS)?;
+            let items: &'static ParamSchema = build_schema(items_val)?;
             ParamSchema::Array { items, description }
         }
         Some("object") if v.get("properties").is_none() => ParamSchema::OpenObject { description },
@@ -264,7 +280,7 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
                     .get("required")
                     .and_then(|r| r.as_bool())
                     .unwrap_or(false);
-                let static_schema: &'static ParamSchema = try_from_json(sub)?;
+                let static_schema: &'static ParamSchema = build_schema(sub)?;
                 let is_required = inline_required || required.contains(&name.as_str());
                 let aliases: &'static [&'static str] = match sub.get("alias") {
                     Some(Value::String(s)) => {
@@ -757,10 +773,15 @@ fn sanitize_object_schema(map: &mut serde_json::Map<String, Value>) {
         map.insert("type".to_string(), json!("object"));
     }
     if !map.contains_key("properties") {
+        // A schema with no properties is an open object, not a closed empty
+        // one: without `additionalProperties` a schema-following generator
+        // can only ever emit `{}` for it.
         map.insert(
             "properties".to_string(),
             Value::Object(serde_json::Map::new()),
         );
+        map.entry("additionalProperties")
+            .or_insert_with(|| json!(true));
     }
     sanitize_required(map);
 
@@ -863,6 +884,8 @@ pub(crate) const BOUNDED_ERR_MAX: usize = 400;
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+
     use serde_json::json;
     use test_case::test_case;
 
@@ -1193,9 +1216,27 @@ mod tests {
     #[test_case(json!("{\"a\": 1}") ; "stringified_object_is_decoded")]
     fn open_object_keeps_keys_and_decodes_strings(value: Value) {
         let schema = try_from_json(&json!({ "type": "object" })).unwrap();
-        assert_eq!(to_json_schema(schema), json!({ "type": "object" }));
+        assert_eq!(
+            to_json_schema(schema),
+            json!({ "type": "object", "additionalProperties": true })
+        );
         assert_eq!(validate(schema, value).unwrap(), json!({"a": 1}));
         assert!(validate(schema, json!([1])).is_err());
+    }
+
+    #[test]
+    fn try_from_json_leaks_a_schema_once() {
+        let schema_json =
+            json!({ "type": "object", "properties": { PATH_PROP: { "type": "string" } } });
+        let first = try_from_json(&schema_json).unwrap();
+        assert!(ptr::eq(first, try_from_json(&schema_json).unwrap()));
+    }
+
+    #[test]
+    fn try_from_json_does_not_cache_a_broken_schema() {
+        let broken = json!({ "type": "array" });
+        assert_eq!(try_from_json(&broken).unwrap_err(), ARRAY_MISSING_ITEMS);
+        assert_eq!(try_from_json(&broken).unwrap_err(), ARRAY_MISSING_ITEMS);
     }
 
     #[test_case(json!({}) ; "empty_schema")]
@@ -1288,11 +1329,11 @@ mod tests {
         assert_eq!(result, input);
     }
 
-    #[test_case(json!({}), json!({"type": "object", "properties": {}}) ; "empty_root")]
-    #[test_case(json!(null), json!({"type": "object", "properties": {}}) ; "missing_root")]
-    #[test_case(json!({"description": ANY_DESCRIPTION}), json!({"description": ANY_DESCRIPTION, "type": "object", "properties": {}}) ; "description_only_root")]
-    #[test_case(json!({"required": ["path"]}), json!({"type": "object", "properties": {}, "required": []}) ; "typeless_root")]
-    #[test_case(json!({"enum": [1, 2, 3]}), json!({"enum": [1, 2, 3], "type": "object", "properties": {}}) ; "enum_root")]
+    #[test_case(json!({}), json!({"type": "object", "properties": {}, "additionalProperties": true}) ; "empty_root")]
+    #[test_case(json!(null), json!({"type": "object", "properties": {}, "additionalProperties": true}) ; "missing_root")]
+    #[test_case(json!({"description": ANY_DESCRIPTION}), json!({"description": ANY_DESCRIPTION, "type": "object", "properties": {}, "additionalProperties": true}) ; "description_only_root")]
+    #[test_case(json!({"required": ["path"]}), json!({"type": "object", "properties": {}, "required": [], "additionalProperties": true}) ; "typeless_root")]
+    #[test_case(json!({"enum": [1, 2, 3]}), json!({"enum": [1, 2, 3], "type": "object", "properties": {}, "additionalProperties": true}) ; "enum_root")]
     fn sanitize_forces_object_root(input: Value, expected: Value) {
         let result = sanitize_tool_input_schema(input);
         assert_eq!(result, expected, "{ROOT_IS_NEVER_EMPTY}");
@@ -1305,8 +1346,8 @@ mod tests {
         assert_eq!(sanitize_tool_input_schema(input.clone()), input);
     }
 
-    #[test_case(json!({"type": "object", "required": {}}), json!({"type": "object", "properties": {}, "required": []}) ; "required_object")]
-    #[test_case(json!({"type": "object", "required": {"foo": true}}), json!({"type": "object", "properties": {}, "required": []}) ; "required_object_with_content")]
+    #[test_case(json!({"type": "object", "required": {}}), json!({"type": "object", "properties": {}, "required": [], "additionalProperties": true}) ; "required_object")]
+    #[test_case(json!({"type": "object", "required": {"foo": true}}), json!({"type": "object", "properties": {}, "required": [], "additionalProperties": true}) ; "required_object_with_content")]
     fn sanitize_required_object_to_array(input: Value, expected: Value) {
         let result = sanitize_tool_input_schema(input);
         assert_eq!(result, expected);
@@ -1407,10 +1448,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sanitize_does_not_close_open_objects() {
-        let result = sanitize_tool_input_schema(json!({"type": "object"}));
-        assert_eq!(result, json!({"type": "object", "properties": {}}));
-        assert!(result.get("additionalProperties").is_none());
+    #[test_case(json!({"type": "object"}), json!({"type": "object", "properties": {}, "additionalProperties": true}) ; "open_object_root")]
+    #[test_case(json!({"type": "object", "properties": {"a": {"type": "string"}}}), json!({"type": "object", "properties": {"a": {"type": "string"}}}) ; "declared_properties_untouched")]
+    #[test_case(json!({"type": "object", "additionalProperties": false}), json!({"type": "object", "properties": {}, "additionalProperties": false}) ; "explicitly_closed_kept")]
+    #[test_case(json!({"type": "object", "additionalProperties": {"type": "string"}}), json!({"type": "object", "properties": {}, "additionalProperties": {"type": "string"}}) ; "map_value_schema_kept")]
+    fn sanitize_marks_propertyless_objects_open(input: Value, expected: Value) {
+        let result = sanitize_tool_input_schema(input);
+        assert_eq!(result, expected);
     }
 }

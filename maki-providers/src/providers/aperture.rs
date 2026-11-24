@@ -2,18 +2,23 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use flume::Sender;
 use maki_config::providers::{OverrideFields, Protocol, ProviderOverride, ProvidersConfig};
-use serde_json::Value;
+use reqwest::header::HeaderMap;
+use serde_json::{Map, Value};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::warn;
 
-use crate::model::{Model, ModelFamily, ModelInfo, ModelPricing, ThinkingSupport, lookup_entry};
+use crate::model::{
+    Capabilities, FactSource, Model, ModelFamily, ModelInfo, ModelPricing, ThinkingSupport,
+    lookup_entry,
+};
+use crate::model_registry;
 use crate::provider::{BoxFuture, Provider};
 use crate::spec::{
     AuthDoc, Build, CatalogDoc, GeneratedDocs, LoginConfig, NO_CURATED_MODELS, Native,
     ProviderRegistry, ProviderSpec,
 };
-use crate::types::ThinkingFallback;
+use crate::types::{EffortDialect, ThinkingFallback, dialect};
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig};
 use maki_storage::id::SessionRef;
 
@@ -37,6 +42,9 @@ const DOC_API_URL: &str = "Aperture gateway (set APERTURE_HOST)";
 const FEATURES: &str =
     "Tailscale Aperture LLM gateway; set APERTURE_HOST or configure in providers.toml";
 const AUTH_DOC: &str = "`APERTURE_HOST` (e.g. `https://your-host.tailnet.ts.net`)";
+/// The generic route speaks chat completions, so a model pinned to think
+/// spells it as chat's `reasoning_effort`, whatever row it borrows from.
+const GENERIC_DIALECT: &EffortDialect<'static> = &dialect::STANDARD;
 const DISCOVERY_NOTE: &str = "Aperture discovers models from your gateway. Set `APERTURE_HOST` to your Tailscale Aperture \
      endpoint (e.g. `https://your-host.tailnet.ts.net`). No API key needed, Tailscale handles auth.";
 
@@ -126,22 +134,37 @@ fn sends_thinking(model: &Model, choice: ThinkingConfig) -> ThinkingConfig {
 
 /// The routed provider builds the request, so it answers, about the model as
 /// its own: a plugin codec finds its declaration and discovery by its slug.
-/// A model that routes nowhere takes the generic path, which sends no effort.
 fn routed_sends_thinking(
     overrides: &Overrides,
     model: &Model,
     choice: ThinkingConfig,
 ) -> ThinkingConfig {
-    routed_model(overrides, model).map_or(choice, |(spec, routed)| {
-        (spec.sends_thinking)(&routed, choice)
-    })
+    match routed_model(overrides, model) {
+        Some((spec, routed)) => (spec.sends_thinking)(&routed, choice),
+        None if model.supports_thinking() => {
+            ThinkingFallback::Dialect(GENERIC_DIALECT).sends(model, choice)
+        }
+        None => choice,
+    }
 }
 
+/// The generic route takes no `thinking_fields`, only its own spelling.
 fn thinking_fields_fallback(model: &Model) -> Option<ThinkingFallback> {
     let config = ProvidersConfig::load_or_default();
     let overrides = config.get(SLUG).map(|def| &def.overrides);
     let (spec, routed) = routed_model(overrides.unwrap_or(&Overrides::new()), model)?;
     (spec.thinking_fields_fallback)(&routed)
+}
+
+/// The fields the generic route adds for `choice`, kept apart from the body so
+/// a refusal strips exactly these.
+fn generic_thinking(model: &Model, choice: ThinkingConfig) -> Map<String, Value> {
+    let mut fields = Value::Object(Map::new());
+    choice.apply_dialect(&mut fields, model, GENERIC_DIALECT);
+    match fields {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    }
 }
 
 fn routed_model(overrides: &Overrides, model: &Model) -> Option<(&'static ProviderSpec, Model)> {
@@ -175,6 +198,14 @@ fn validate_overrides(overrides: &Overrides) {
                     model, base, "base is not an OpenAI-compatible provider, ignoring"
                 );
             }
+            if let Some(like) = &f.like
+                && Capabilities::like(like).is_none()
+            {
+                warn!(
+                    provider,
+                    model, like, "like names no model Maki knows, ignoring"
+                );
+            }
         }
     }
 }
@@ -197,6 +228,7 @@ fn merged_override(overrides: &Overrides, provider_id: &str, model_id: &str) -> 
             .path_prefix
             .clone()
             .or_else(|| po.default.path_prefix.clone()),
+        like: m.like.clone().or_else(|| po.default.like.clone()),
     }
 }
 
@@ -231,14 +263,14 @@ fn path_prefix(spec: Option<&'static ProviderSpec>, merged: &OverrideFields) -> 
 
 /// Clone the shared auth, appending the path prefix to the host. The gateway
 /// forwards the resulting path to the upstream.
-fn routed_auth(auth: &Arc<Mutex<ResolvedAuth>>, prefix: &str) -> Arc<Mutex<ResolvedAuth>> {
+fn routed_auth(auth: &Mutex<ResolvedAuth>, prefix: &str) -> ResolvedAuth {
     let mut cloned = auth.lock().unwrap().clone();
     if !prefix.is_empty()
         && let Some(base) = cloned.base_url.as_deref()
     {
         cloned.base_url = Some(format!("{}{prefix}", base.trim_end_matches('/')));
     }
-    Arc::new(Mutex::new(cloned))
+    cloned
 }
 
 /// The model the routed provider should stream against. The gateway strips the
@@ -253,12 +285,28 @@ fn native_route_model(model: &Model, spec: &'static ProviderSpec, bare_model_id:
     m
 }
 
+/// A routed provider and the auth cell it reads, which every call rewrites
+/// from the gateway auth so a rotated token still reaches the route.
+struct Route {
+    auth: Arc<Mutex<ResolvedAuth>>,
+    provider: Arc<dyn Provider>,
+}
+
+impl Route {
+    fn serve(&self, auth: ResolvedAuth) -> Arc<dyn Provider> {
+        *self.auth.lock().unwrap() = auth;
+        Arc::clone(&self.provider)
+    }
+}
+
 pub struct Aperture {
     compat: OpenAiCompatProvider,
     auth: Arc<Mutex<ResolvedAuth>>,
     timeouts: Timeouts,
     system_prefix: Option<String>,
     overrides: Overrides,
+    /// Keyed by the routed slug and the path prefix its auth carries.
+    routes: Mutex<HashMap<(&'static str, String), Route>>,
 }
 
 impl Aperture {
@@ -291,6 +339,7 @@ impl Aperture {
             timeouts,
             system_prefix: None,
             overrides,
+            routes: Mutex::default(),
         }
     }
 
@@ -299,7 +348,29 @@ impl Aperture {
         self
     }
 
+    /// Builds outside the map lock, so a slow build holds up no other route.
+    /// Two first calls racing each build one, and the first insert wins.
     fn routed_provider(
+        &self,
+        spec: &'static ProviderSpec,
+        prefix: &str,
+    ) -> Option<Arc<dyn Provider>> {
+        let auth = routed_auth(&self.auth, prefix);
+        let key = (spec.slug, prefix.to_owned());
+        if let Some(route) = self.routes.lock().unwrap().get(&key) {
+            return Some(route.serve(auth));
+        }
+        let cell = Arc::new(Mutex::new(auth.clone()));
+        let provider = self.build_route(spec, Arc::clone(&cell))?;
+        let mut routes = self.routes.lock().unwrap();
+        let route = routes.entry(key).or_insert(Route {
+            auth: cell,
+            provider: Arc::from(provider),
+        });
+        Some(route.serve(auth))
+    }
+
+    fn build_route(
         &self,
         spec: &'static ProviderSpec,
         auth: Arc<Mutex<ResolvedAuth>>,
@@ -362,8 +433,12 @@ fn parse_models(body: &Value, overrides: &Overrides) -> Vec<ModelInfo> {
                 } else {
                     format!("{provider_id}/{id}")
                 },
-                context_window: ov.context_window,
-                max_output_tokens: ov.max_output_tokens,
+                context_window: ov
+                    .context_window
+                    .or_else(|| payload_u32(m, "context_window_tokens")),
+                max_output_tokens: ov
+                    .max_output_tokens
+                    .or_else(|| payload_u32(m, "max_output_tokens")),
                 pricing: m["pricing"].as_object().map(|p| {
                     ModelPricing::per_million(
                         price_per_m(p.get("input")),
@@ -385,6 +460,10 @@ fn parse_models(body: &Value, overrides: &Overrides) -> Vec<ModelInfo> {
         .collect()
 }
 
+fn payload_u32(model: &Value, field: &str) -> Option<u32> {
+    u32::try_from(model[field].as_u64()?).ok()
+}
+
 /// Reconcile a model's metadata against its routed native provider's static
 /// table, then layer user overrides on top. The static table is the baseline
 /// (so `aperture/zai/glm-5.2` picks up Zai's real `context_window` without
@@ -394,26 +473,77 @@ fn apply_adjustments(model: &mut Model, overrides: &Overrides) {
         return;
     };
     let ov = merged_override(overrides, provider_id, model_id);
-    if let Some(spec) = routed_spec(provider_id, &ov) {
+    let payload = model_registry::discovered(SLUG, &model.id);
+    let payload_context = payload.as_ref().and_then(|info| info.context_window);
+    let payload_output = payload.as_ref().and_then(|info| info.max_output_tokens);
+    let routed = routed_spec(provider_id, &ov);
+    if let Some(spec) = routed {
         model.family = spec.family;
-        model.thinking_override = model
-            .thinking_override
-            .or_else(|| ThinkingSupport::from_flags(Some(spec.supports_thinking), false));
+        if model.thinking_override.is_none() {
+            model.thinking_override =
+                ThinkingSupport::from_flags(Some(spec.supports_thinking), false);
+            model.sources.thinking = FactSource::Default;
+        }
         if let Some(entry) = lookup_entry(spec.models(), model_id) {
-            model.context_window = entry.context_window.unwrap_or(model.context_window);
-            model.max_output_tokens = entry.max_output_tokens;
-            model.supports_vision_override =
-                model.supports_vision_override.or(entry.supports_vision);
+            if let Some((tokens, source)) = sourced(payload_context, entry.context_window) {
+                model.context_window = tokens;
+                model.sources.context_window = source;
+            }
+            if let Some((tokens, source)) = sourced(payload_output, entry.max_output_tokens) {
+                model.max_output_tokens = Some(tokens);
+                model.sources.max_output_tokens = source;
+            }
+        }
+    }
+    if let Some((borrowed, source)) = borrowed_capabilities(&ov, routed, provider_id, model_id) {
+        model.family = borrowed.family;
+        model.supports_tool_examples_override = model
+            .supports_tool_examples_override
+            .or(borrowed.supports_tool_examples);
+        if model.supports_vision_override.is_none() && borrowed.supports_vision.is_some() {
+            model.supports_vision_override = borrowed.supports_vision;
+            model.sources.vision = source;
         }
     }
     if let Some(cw) = ov.context_window {
         model.context_window = cw;
+        model.sources.context_window = FactSource::Config;
     }
-    model.max_output_tokens = ov.max_output_tokens.or(model.max_output_tokens);
+    if let Some(tokens) = ov.max_output_tokens {
+        model.max_output_tokens = Some(tokens);
+        model.sources.max_output_tokens = FactSource::Config;
+    }
     if let Some(thinking) = ov.supports_thinking {
         model.thinking_override = ThinkingSupport::from_flags(Some(thinking), false);
+        model.sources.thinking = FactSource::Config;
     }
-    model.supports_vision_override = ov.supports_vision.or(model.supports_vision_override);
+    if let Some(vision) = ov.supports_vision {
+        model.supports_vision_override = Some(vision);
+        model.sources.vision = FactSource::Config;
+    }
+}
+
+/// The gateway's own limit describes this deployment, so it outranks the
+/// routed table.
+fn sourced(payload: Option<u32>, table: Option<u32>) -> Option<(u32, FactSource)> {
+    payload
+        .map(|tokens| (tokens, FactSource::Discovery))
+        .or_else(|| Some((table?, FactSource::Table)))
+}
+
+/// An explicit `like` wins. Without one the gateway already names the
+/// upstream, so `aperture/openai/gpt-5.4` reads like `openai/gpt-5.4`.
+fn borrowed_capabilities(
+    ov: &OverrideFields,
+    routed: Option<&'static ProviderSpec>,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<(Capabilities, FactSource)> {
+    if let Some(borrowed) = ov.like.as_deref().and_then(Capabilities::like) {
+        return Some((borrowed, FactSource::Like));
+    }
+    let upstream = routed.or_else(|| ProviderRegistry::get(provider_id))?;
+    Some((Capabilities::of(upstream, model_id)?, FactSource::Table))
 }
 
 impl Provider for Aperture {
@@ -423,7 +553,7 @@ impl Provider for Aperture {
         messages: &'a [Message],
         system: &'a str,
         tools: &'a Value,
-        event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
@@ -431,9 +561,9 @@ impl Provider for Aperture {
             let (provider_id, model_id) = model.id.split_once('/').unwrap_or(("", &model.id));
             let ov = merged_override(&self.overrides, provider_id, model_id);
             let spec = routed_spec(provider_id, &ov);
-            let auth = routed_auth(&self.auth, &path_prefix(spec, &ov));
+            let prefix = path_prefix(spec, &ov);
             if let Some(spec) = spec
-                && let Some(provider) = self.routed_provider(spec, Arc::clone(&auth))
+                && let Some(provider) = self.routed_provider(spec, &prefix)
             {
                 let request_model = native_route_model(model, spec, model_id);
                 return provider
@@ -448,14 +578,26 @@ impl Provider for Aperture {
                     )
                     .await;
             }
-            let auth = auth.lock().unwrap().clone();
+            let auth = routed_auth(&self.auth, &prefix);
             let mut buf = String::new();
             let system = super::with_prefix(&self.system_prefix, system, &mut buf);
-            let body =
+            let mut body =
                 self.compat
                     .build_body(model, messages, system, tools, opts.thinking, auth.top_p);
+            let thinking = generic_thinking(model, opts.thinking);
+            let thinking_keys: Vec<String> = thinking.keys().cloned().collect();
+            if let Some(object) = body.as_object_mut() {
+                object.extend(thinking);
+            }
             self.compat
-                .do_stream(model, &[], &body, event_tx, &auth)
+                .stream_with_thinking_retry(
+                    model,
+                    &HeaderMap::new(),
+                    body,
+                    &thinking_keys,
+                    event_tx,
+                    &auth,
+                )
                 .await
         })
     }
@@ -478,8 +620,7 @@ impl Provider for Aperture {
             let model_id = model_id.to_string();
             let ov = merged_override(&self.overrides, provider_id, &model_id);
             if let Some(spec) = routed_spec(provider_id, &ov)
-                && let Some(routed) = self
-                    .routed_provider(spec, routed_auth(&self.auth, &path_prefix(Some(spec), &ov)))
+                && let Some(routed) = self.routed_provider(spec, &path_prefix(Some(spec), &ov))
             {
                 let full_id = std::mem::replace(&mut model.id, model_id);
                 routed.adjust_model(model);
@@ -495,15 +636,28 @@ mod tests {
     use super::*;
     use crate::Effort;
     use crate::model::ModelFamily;
-    use crate::test_support::register_bundled;
+    use crate::test_support::{Canned, isolated_home, register_bundled, serve};
+    use reqwest::header::AUTHORIZATION;
     use serde_json::json;
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     const ROUTED_SLUG: &str = "routed-plugin";
     const ROUTED_HOST: &str = "routed.example";
     const ROUTED_VISION_MODEL: &str = "routed-vision";
+    const ROUTED_LIMITS_MODEL: &str = "routed-limits";
     /// No row describes it, so it takes the openai codec's thinking support.
     const ROUTED_CHAT_SPEC: &str = "aperture/routed-plugin/routed-chat";
+    const NATIVE_CHAT_SPEC: &str = "aperture/ollama/qwen3";
+    const PROMPT: &str = "hi";
+    const FIRST_TOKEN: &str = "Bearer first";
+    const ROTATED_TOKEN: &str = "Bearer rotated";
+    const ANSWER: Canned = Canned::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+    );
+    const TWO_TURNS: &[Canned] = &[ANSWER, ANSWER];
+    const REBUILT: &str = "the route was built again instead of reused";
+    const STALE_TOKEN: &str = "a routed request missed the gateway's current token";
 
     fn register_routed() {
         register_bundled(
@@ -513,7 +667,10 @@ mod tests {
                 "codec": "openai",
                 "openai": { "thinking": { "dialect": "high-only" } },
                 "aperture": { "path_prefix": DEFAULT_PATH_PREFIX },
-                "models": [{ "prefixes": [ROUTED_VISION_MODEL], "supports_vision": true }],
+                "models": [
+                    { "prefixes": [ROUTED_VISION_MODEL], "supports_vision": true },
+                    { "prefixes": [ROUTED_LIMITS_MODEL], "context_window": 64000 }
+                ],
             }),
             ROUTED_HOST,
         );
@@ -648,7 +805,7 @@ mod tests {
         register_routed();
         let prefix = path_prefix(slug.map(route), &OverrideFields::default());
         let auth = routed_auth(&test_auth(), &prefix);
-        assert_eq!(auth.lock().unwrap().base_url.as_deref(), expected);
+        assert_eq!(auth.base_url.as_deref(), expected);
     }
 
     #[test_case(Some("") , Some("https://aperture.example.com") ; "empty_prefix_keeps_bare_host")]
@@ -661,7 +818,7 @@ mod tests {
             ..Default::default()
         };
         let auth = routed_auth(&test_auth(), &path_prefix(Some(route("zai")), &merged));
-        assert_eq!(auth.lock().unwrap().base_url.as_deref(), expected);
+        assert_eq!(auth.base_url.as_deref(), expected);
     }
 
     #[test]
@@ -672,7 +829,7 @@ mod tests {
         )));
         let routed = routed_auth(&auth, DEFAULT_PATH_PREFIX);
         assert_eq!(
-            routed.lock().unwrap().base_url.as_deref(),
+            routed.base_url.as_deref(),
             Some("https://aperture.example.com/v1")
         );
     }
@@ -733,25 +890,32 @@ mod tests {
         let body = json!({
             "object": "list",
             "data": [
-                {"id": "qwen3.6", "metadata": {"provider": {"id": "ollama"}}, "pricing": {"input": "0.000001", "output": 0.000002, "input_cache_read": "0.0000001"}},
-                {"id": "gemma4", "metadata": {"provider": {"id": "ikora"}}},
+                {"id": "qwen3.6", "metadata": {"provider": {"id": "ollama"}}, "context_window_tokens": 1048576, "max_output_tokens": 262144, "pricing": {"input": "0.000001", "output": 0.000002, "input_cache_read": "0.0000001"}},
+                {"id": "gemma4", "metadata": {"provider": {"id": "ikora"}}, "context_window_tokens": 128000, "max_output_tokens": 8192},
                 {"id": "raw-model"}
             ]
         });
         let models = parse_models(&body, &overrides);
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].id, "ollama/qwen3.6");
-        assert_eq!(models[0].context_window, Some(65_536));
+        assert_eq!(
+            models[0].context_window,
+            Some(65_536),
+            "override beats the payload"
+        );
         assert_eq!(models[0].supports_vision, Some(true));
-        assert!(models[0].max_output_tokens.is_none());
+        assert_eq!(models[0].max_output_tokens, Some(262_144));
         let p = models[0].pricing.as_ref().unwrap();
         assert!((p.input - 1.0).abs() < 1e-9);
         assert!((p.output - 2.0).abs() < 1e-9);
         assert!((p.cache_read - 0.1).abs() < 1e-9);
         assert_eq!(models[1].id, "ikora/gemma4");
+        assert_eq!(models[1].context_window, Some(128_000));
+        assert_eq!(models[1].max_output_tokens, Some(8_192));
         assert!(models[1].pricing.is_none());
         assert!(models[1].supports_vision.is_none());
         assert_eq!(models[2].id, "raw-model");
+        assert!(models[2].context_window.is_none());
     }
 
     #[test]
@@ -768,6 +932,75 @@ mod tests {
         assert_eq!(model.context_window, 1_000_000);
         assert_eq!(model.max_output_tokens, Some(131_072));
         assert_eq!(model.family, ModelFamily::Glm);
+    }
+
+    #[test]
+    fn gateway_limits_beat_a_routed_static_table() {
+        crate::model_registry::set_known_models(
+            "aperture",
+            vec![ModelInfo {
+                id: "zai/glm-5.2".into(),
+                context_window: Some(123_456),
+                max_output_tokens: Some(7_890),
+                ..ModelInfo::default()
+            }],
+        );
+        let mut model = Model::from_spec("aperture/zai/glm-5.2").unwrap();
+        apply_adjustments(&mut model, &Overrides::new());
+        assert_eq!(model.context_window, 123_456);
+        assert_eq!(model.max_output_tokens, Some(7_890));
+        assert_eq!(model.sources.context_window, FactSource::Discovery);
+        assert_eq!(model.sources.max_output_tokens, FactSource::Discovery);
+        crate::model_registry::set_known_models("aperture", Vec::new());
+    }
+
+    #[test]
+    fn a_table_row_without_max_output_does_not_wipe_the_payload() {
+        register_routed();
+        let id = format!("{ROUTED_SLUG}/{ROUTED_LIMITS_MODEL}");
+        crate::model_registry::set_known_models(
+            "aperture",
+            vec![ModelInfo {
+                id: id.clone(),
+                context_window: Some(123_456),
+                max_output_tokens: Some(7_890),
+                ..ModelInfo::default()
+            }],
+        );
+        let mut model = Model::from_spec(&format!("aperture/{id}")).unwrap();
+        apply_adjustments(&mut model, &Overrides::new());
+        assert_eq!(model.context_window, 123_456);
+        assert_eq!(model.max_output_tokens, Some(7_890));
+        crate::model_registry::set_known_models("aperture", Vec::new());
+    }
+
+    #[test]
+    fn an_override_beats_both_the_payload_and_the_table() {
+        crate::model_registry::set_known_models(
+            "aperture",
+            vec![ModelInfo {
+                id: "zai/glm-5.2".into(),
+                context_window: Some(123_456),
+                max_output_tokens: Some(7_890),
+                ..ModelInfo::default()
+            }],
+        );
+        let overrides = Overrides::from([(
+            "zai".to_string(),
+            ProviderOverride {
+                default: OverrideFields {
+                    context_window: Some(1_000),
+                    max_output_tokens: Some(500),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]);
+        let mut model = Model::from_spec("aperture/zai/glm-5.2").unwrap();
+        apply_adjustments(&mut model, &overrides);
+        assert_eq!(model.context_window, 1_000);
+        assert_eq!(model.max_output_tokens, Some(500));
+        crate::model_registry::set_known_models("aperture", Vec::new());
     }
 
     #[test]
@@ -855,6 +1088,92 @@ mod tests {
         assert!(!model.supports_thinking());
     }
 
+    const OPAQUE_UPSTREAM: &str = "azureai";
+    const OPAQUE_MODEL: &str = "opaque-model";
+    const CLAUDE_TARGET: &str = "anthropic/claude-opus-5";
+
+    fn opaque_override(fields: OverrideFields) -> Overrides {
+        Overrides::from([(
+            OPAQUE_UPSTREAM.to_string(),
+            ProviderOverride {
+                default: OverrideFields::default(),
+                models: HashMap::from([(OPAQUE_MODEL.to_string(), fields)]),
+            },
+        )])
+    }
+
+    fn opaque_model(overrides: &Overrides) -> Model {
+        let mut model =
+            Model::from_spec(&format!("aperture/{OPAQUE_UPSTREAM}/{OPAQUE_MODEL}")).unwrap();
+        apply_adjustments(&mut model, overrides);
+        model
+    }
+
+    #[test]
+    fn like_lends_capabilities_but_not_limits_or_price() {
+        let model = opaque_model(&opaque_override(OverrideFields {
+            like: Some(CLAUDE_TARGET.into()),
+            ..Default::default()
+        }));
+        assert_eq!(model.family, ModelFamily::Claude);
+        assert_eq!(model.vision_with_source(), (true, FactSource::Like));
+        assert!(model.supports_tool_examples());
+        assert_eq!(model.context_window, SPEC.fallback_context_window);
+        assert_eq!(model.sources.context_window, FactSource::Default);
+        assert!(model.pricing.is_zero());
+        assert_eq!(model.thinking_with_source(), (false, FactSource::Default));
+    }
+
+    #[test]
+    fn a_stated_field_wins_over_like() {
+        let model = opaque_model(&opaque_override(OverrideFields {
+            like: Some(CLAUDE_TARGET.into()),
+            supports_vision: Some(false),
+            context_window: Some(1_000),
+            ..Default::default()
+        }));
+        assert_eq!(model.family, ModelFamily::Claude);
+        assert_eq!(model.vision_with_source(), (false, FactSource::Config));
+        assert_eq!(model.context_window, 1_000);
+        assert_eq!(model.sources.context_window, FactSource::Config);
+    }
+
+    #[test]
+    fn like_does_not_change_the_route() {
+        let overrides = opaque_override(OverrideFields {
+            like: Some("zai/glm-5.3".into()),
+            ..Default::default()
+        });
+        let model = opaque_model(&overrides);
+        assert_eq!(model.family, ModelFamily::Glm);
+        assert!(routed_model(&overrides, &model).is_none());
+    }
+
+    #[test]
+    fn the_gateway_provider_id_names_the_row() {
+        let mut model = Model::from_spec("aperture/openai/gpt-6-sol").unwrap();
+        apply_adjustments(&mut model, &Overrides::new());
+        assert_eq!(model.family, ModelFamily::Gpt);
+        assert_eq!(model.vision_with_source(), (true, FactSource::Table));
+    }
+
+    #[test]
+    fn an_unknown_like_falls_back_to_the_gateway_provider_id() {
+        let overrides = Overrides::from([(
+            "zai".to_string(),
+            ProviderOverride {
+                default: OverrideFields {
+                    like: Some("nobody/nothing".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]);
+        let mut model = Model::from_spec("aperture/zai/glm-5.2").unwrap();
+        apply_adjustments(&mut model, &overrides);
+        assert_eq!(model.family, ModelFamily::Glm);
+    }
+
     /// The routed provider answers, not Aperture, which declares no thinking of
     /// its own. Expectations are spelled out rather than read back out of the
     /// spec table, or the test would agree with whatever the code found.
@@ -884,6 +1203,71 @@ mod tests {
         assert!(!model.supports_thinking());
         aperture.adjust_model(&mut model);
         assert!(model.supports_thinking());
+    }
+
+    fn gateway_auth(host: &str, token: &str) -> ResolvedAuth {
+        ResolvedAuth::for_test(
+            Some(host.to_owned()),
+            vec![(AUTHORIZATION.as_str().to_owned(), token.to_owned())],
+        )
+    }
+
+    async fn ask(aperture: &Aperture, model: &Model) {
+        ask_with(aperture, model, RequestOptions::default()).await;
+    }
+
+    async fn ask_with(aperture: &Aperture, model: &Model, opts: RequestOptions) {
+        let (tx, _rx) = unbounded_channel();
+        aperture
+            .stream_message(
+                model,
+                &[Message::user(PROMPT.to_owned())],
+                "",
+                &json!([]),
+                &tx,
+                opts,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn only_route(aperture: &Aperture) -> Arc<dyn Provider> {
+        let routes = aperture.routes.lock().unwrap();
+        assert_eq!(routes.len(), 1, "{REBUILT}");
+        Arc::clone(&routes.values().next().unwrap().provider)
+    }
+
+    #[test_case(NATIVE_CHAT_SPEC ; "native_route")]
+    #[test_case(ROUTED_CHAT_SPEC ; "codec_plugin_route")]
+    #[tokio::test]
+    async fn route_is_built_once_and_follows_the_gateway_auth(spec: &str) {
+        let _home = isolated_home();
+        register_routed();
+        let (base_url, requests) = serve(TWO_TURNS);
+        let host = base_url.trim_end_matches(DEFAULT_PATH_PREFIX);
+        let auth = Arc::new(Mutex::new(gateway_auth(host, FIRST_TOKEN)));
+        let aperture = Aperture::with_auth_and_overrides(
+            Arc::clone(&auth),
+            Timeouts::default(),
+            Overrides::new(),
+        );
+        let mut model = Model::from_spec(spec).unwrap();
+
+        ask(&aperture, &model).await;
+        let built = only_route(&aperture);
+        *auth.lock().unwrap() = gateway_auth(host, ROTATED_TOKEN);
+        ask(&aperture, &model).await;
+        aperture.adjust_model(&mut model);
+
+        assert!(Arc::ptr_eq(&built, &only_route(&aperture)), "{REBUILT}");
+        let tokens: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.authorization().to_owned())
+            .collect();
+        assert_eq!(tokens, [FIRST_TOKEN, ROTATED_TOKEN], "{STALE_TOKEN}");
     }
 
     #[test]
@@ -992,5 +1376,72 @@ supports_vision = true
         assert_eq!(path_prefix(Some(route("zai")), &ov), "");
         let ov2 = merged_override(&overrides, "zai", "other");
         assert_eq!(ov2.context_window, Some(128_000));
+    }
+
+    const REASONING_EFFORT: &str = "reasoning_effort";
+    const REFUSED_REASONING: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"unsupported parameter: reasoning_effort","type":"invalid_request_error"}}"#,
+    );
+    const REFUSAL_THEN_ANSWERS: &[Canned] = &[REFUSED_REASONING, ANSWER, ANSWER];
+    const ZAI_TARGET: &str = "zai/glm-5.3";
+
+    fn pinned_thinking() -> Overrides {
+        opaque_override(OverrideFields {
+            supports_thinking: Some(true),
+            like: Some(ZAI_TARGET.into()),
+            ..Default::default()
+        })
+    }
+
+    #[test_case(pinned_thinking(), Some("high") ; "a_pin_sends_chat_effort_whatever_like_names")]
+    #[test_case(Overrides::new(), None ; "no_pin_sends_nothing")]
+    fn the_generic_route_spells_thinking_the_chat_way(
+        overrides: Overrides,
+        expected: Option<&str>,
+    ) {
+        let model = opaque_model(&overrides);
+        let fields = generic_thinking(&model, ThinkingConfig::Effort(Effort::High));
+        assert_eq!(
+            fields.get(REASONING_EFFORT).and_then(Value::as_str),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_generic_pin_reports_what_the_chat_spelling_sends() {
+        let overrides = pinned_thinking();
+        let model = opaque_model(&overrides);
+        assert_eq!(model.thinking_with_source(), (true, FactSource::Config));
+        assert_eq!(
+            routed_sends_thinking(&overrides, &model, ThinkingConfig::Effort(Effort::Max)),
+            ThinkingConfig::Effort(Effort::High)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_reasoning_effort_is_replayed_and_remembered() {
+        let _home = isolated_home();
+        let (base_url, requests) = serve(REFUSAL_THEN_ANSWERS);
+        let host = base_url.trim_end_matches(DEFAULT_PATH_PREFIX);
+        let auth = Arc::new(Mutex::new(gateway_auth(host, FIRST_TOKEN)));
+        let overrides = pinned_thinking();
+        let model = opaque_model(&overrides);
+        let aperture = Aperture::with_auth_and_overrides(auth, Timeouts::default(), overrides);
+        let opts = RequestOptions {
+            thinking: ThinkingConfig::Adaptive,
+            ..Default::default()
+        };
+
+        ask_with(&aperture, &model, opts).await;
+        ask_with(&aperture, &model, opts).await;
+
+        let sent: Vec<bool> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.json().get(REASONING_EFFORT).is_some())
+            .collect();
+        assert_eq!(sent, [true, false, false]);
     }
 }

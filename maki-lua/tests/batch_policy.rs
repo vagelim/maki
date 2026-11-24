@@ -3,9 +3,14 @@
 
 mod common;
 
+use maki_lua::test_support::wait_next;
+use std::iter;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::unbounded_channel;
 
 use common::{Chat, call_ctx, exec, next_task_done, poll_until, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
@@ -351,9 +356,9 @@ fn runaway_child_under_cancel_still_terminates() {
 struct RunningBatch {
     trigger: maki_agent::cancel::CancelTrigger,
     body: Arc<SharedBuf>,
-    result: flume::Receiver<Result<String, String>>,
+    result: Receiver<Result<String, String>>,
     /// Kept alive so the handler's later events still have a receiver.
-    _events: flume::Receiver<Envelope>,
+    _events: UnboundedReceiver<Envelope>,
 }
 
 fn start_batch(tool_calls: Value) -> RunningBatch {
@@ -361,10 +366,10 @@ fn start_batch(tool_calls: Value) -> RunningBatch {
 }
 
 fn start_batch_with(child_src: String, tool_calls: Value) -> RunningBatch {
-    let (event_tx, events) = flume::unbounded();
+    let (event_tx, mut events) = unbounded_channel();
     let event_tx = EventSender::new(event_tx, 0);
     let (trigger, token) = CancelToken::new();
-    let (result_tx, result) = flume::bounded(1);
+    let (result_tx, result) = sync_channel(1);
     thread::spawn(move || {
         let (reg, _host) = load_batch_host_with(&child_src);
         let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
@@ -376,15 +381,15 @@ fn start_batch_with(child_src: String, tool_calls: Value) -> RunningBatch {
     });
     RunningBatch {
         trigger,
-        body: recv_live_buf(&events),
+        body: recv_live_buf(&mut events),
         result,
         _events: events,
     }
 }
 
-fn recv_live_buf(rx: &flume::Receiver<Envelope>) -> Arc<SharedBuf> {
+fn recv_live_buf(rx: &mut UnboundedReceiver<Envelope>) -> Arc<SharedBuf> {
     let deadline = Instant::now() + PAINT_TIMEOUT;
-    while let Ok(env) = rx.recv_deadline(deadline) {
+    while let Some(env) = wait_next(rx, deadline.saturating_duration_since(Instant::now())) {
         if let AgentEvent::LiveToolBuf { id, body } = env.event
             && id == BATCH_ID
         {
@@ -663,7 +668,7 @@ fn restore_snapshot_lines_opts(
     clicks: Vec<usize>,
 ) -> Vec<Vec<(String, SpanStyle)>> {
     let handle = host.event_handle();
-    let (tx, rx) = flume::unbounded();
+    let (tx, mut rx) = unbounded_channel();
     handle.request_restore(
         maki_lua::RestoreItem {
             tool: Arc::from(BATCH_TOOL),
@@ -684,7 +689,7 @@ fn restore_snapshot_lines_opts(
     handle.wait_restore_complete_for_test();
     barrier(host);
     snapshot_lines(
-        drain_snapshots(&rx, BATCH_ID)
+        drain_snapshots(&mut rx, BATCH_ID)
             .last()
             .expect("no snapshot emitted"),
     )
@@ -696,8 +701,8 @@ fn barrier(host: &PluginHost) {
     host.load_source("barrier", "").unwrap();
 }
 
-fn drain_snapshots(rx: &flume::Receiver<Envelope>, tool_use_id: &str) -> Vec<BufferSnapshot> {
-    rx.drain()
+fn drain_snapshots(rx: &mut UnboundedReceiver<Envelope>, tool_use_id: &str) -> Vec<BufferSnapshot> {
+    iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|env| match env.event {
             AgentEvent::ToolSnapshot { id, snapshot, .. } => {
                 assert_eq!(id, tool_use_id);
@@ -1258,7 +1263,7 @@ fn exec_live(
     tool: &str,
     input: &Value,
 ) -> (ToolExecResult, Vec<BufferSnapshot>) {
-    let (tx, rx) = flume::unbounded();
+    let (tx, mut rx) = unbounded_channel();
     let event_tx = EventSender::new(tx, 0);
     let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(tool_use_id));
     ctx.registry = Arc::clone(reg);
@@ -1270,7 +1275,7 @@ fn exec_live(
         .expect("parse failed");
     let result = runtime().block_on(inv.execute(&ctx));
     barrier(host);
-    (result, drain_snapshots(&rx, tool_use_id))
+    (result, drain_snapshots(&mut rx, tool_use_id))
 }
 
 fn exec_batch_live(
@@ -1502,12 +1507,12 @@ end
 struct MovableBatch {
     reg: Arc<ToolRegistry>,
     host: PluginHost,
-    ui: flume::Receiver<UiAction>,
+    ui: UnboundedReceiver<UiAction>,
     mailbox: SessionMailbox,
     body: Arc<SharedBuf>,
     _seed: Arc<AgentSeed>,
     run: Option<CancelTrigger>,
-    events: flume::Receiver<Envelope>,
+    events: UnboundedReceiver<Envelope>,
 }
 
 impl MovableBatch {
@@ -1519,17 +1524,16 @@ impl MovableBatch {
         tool_calls: Value,
         permissions: PluginPermissions,
     ) -> (Self, JoinHandle<ToolDoneEvent>) {
-        let (reg, host) = load_batch_host_as(MOVABLE_CHILD_SRC, permissions);
-        host.ui_attachment().attach();
-        let ui = host.ui_action_rx();
+        let (reg, mut host) = load_batch_host_as(MOVABLE_CHILD_SRC, permissions);
+        let ui = host.take_ui_action_rx().unwrap();
         let Chat { id, mailbox, seed } = Chat::live();
         let (run, run_token) = CancelToken::new();
-        let (ctx, events) = call_ctx(&reg, id, &run_token, BATCH_ID);
+        let (ctx, mut events) = call_ctx(&reg, id, &run_token, BATCH_ID);
         let call = thread::spawn({
             let reg = Arc::clone(&reg);
             move || exec(&reg, BATCH_TOOL, batch_input(tool_calls), &ctx)
         });
-        let body = recv_live_buf(&events);
+        let body = recv_live_buf(&mut events);
         let batch = Self {
             reg,
             host,
@@ -1567,10 +1571,9 @@ impl MovableBatch {
     }
 
     /// Waits for the batch to say it is made of {want}, as `(id, name, status)`.
-    fn wait_parts(&self, want: &[(&str, &str, PartStatus)]) {
+    fn wait_parts(&mut self, want: &[(&str, &str, PartStatus)]) {
         poll_until(&format!("parts never became {want:?}"), || {
-            self.events
-                .try_iter()
+            iter::from_fn(|| self.events.try_recv().ok())
                 .any(|envelope| match &envelope.event {
                     AgentEvent::ToolParts { id, parts } if id == BATCH_ID => parts
                         .iter()
@@ -1583,8 +1586,8 @@ impl MovableBatch {
     }
 
     /// The final reply of a moved batch, as its task tab gets it.
-    fn task_done(&self) -> ToolDoneEvent {
-        next_task_done(&self.ui)
+    fn task_done(&mut self) -> ToolDoneEvent {
+        next_task_done(&mut self.ui)
     }
 }
 
@@ -1593,7 +1596,7 @@ impl MovableBatch {
 /// result is the whole final reply.
 #[test]
 fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children() {
-    let (batch, call) = MovableBatch::start(json!([
+    let (mut batch, call) = MovableBatch::start(json!([
         { "tool": OK_TOOL, "parameters": { "tag": "a" } },
         { "tool": HOOKED_TOOL, "parameters": { "tag": "early" } },
         { "tool": HOOKED_TOOL, "parameters": { "tag": "late" } },
@@ -1640,7 +1643,7 @@ fn batch_moves_with_finished_results_inline_and_replies_with_the_late_children()
 #[test_case(Some(MARKDOWN_FORMAT), true ; "markdown_last_child")]
 #[test_case(None, false ; "plain_last_child")]
 fn a_moved_batch_reports_each_child_as_it_lands(last_format: Option<&str>, markdown_reply: bool) {
-    let (batch, call) = MovableBatch::start(json!([
+    let (mut batch, call) = MovableBatch::start(json!([
         { "tool": HOOKED_TOOL, "parameters": { "tag": "a", "format": MARKDOWN_FORMAT } },
         { "tool": HOOKED_TOOL, "parameters": { "tag": "b", "format": last_format } },
     ]));
@@ -1691,7 +1694,7 @@ fn a_moved_batch_reports_each_child_as_it_lands(last_format: Option<&str>, markd
 /// the receipt.
 #[test]
 fn batch_declines_while_a_child_without_a_hook_runs_and_moves_once_it_finished() {
-    let (batch, call) = MovableBatch::start(json!([
+    let (mut batch, call) = MovableBatch::start(json!([
         { "tool": HOOKED_TOOL, "parameters": { "tag": "a" } },
         { "tool": EDIT_TOOL, "parameters": { "tag": "b" } },
     ]));
@@ -1727,7 +1730,7 @@ fn batch_declines_while_a_child_without_a_hook_runs_and_moves_once_it_finished()
 /// results, and the ask never reaches the child, which cannot move inside it.
 #[test]
 fn a_background_child_moves_the_batch_once_the_rest_finished() {
-    let (batch, call) = MovableBatch::start(json!([
+    let (mut batch, call) = MovableBatch::start(json!([
         { "tool": HOOKED_TOOL, "parameters": { "tag": "slow", "background": true } },
         { "tool": EDIT_TOOL, "parameters": { "tag": "quick" } },
     ]));
@@ -1761,7 +1764,7 @@ fn a_background_child_moves_the_batch_once_the_rest_finished() {
 /// is a task of its own and no part, leaves the other ids alone.
 #[test]
 fn batch_parts_keep_their_place_and_leave_subagents_out() {
-    let (batch, call) = MovableBatch::start(json!([
+    let (mut batch, call) = MovableBatch::start(json!([
         { "tool": HOOKED_TOOL, "parameters": { "tag": "agent", "subagent": true } },
         { "tool": EDIT_TOOL, "parameters": { "tag": "quick" } },
         { "tool": HOOKED_TOOL, "parameters": { "tag": "slow" } },
@@ -1781,7 +1784,11 @@ fn batch_parts_keep_their_place_and_leave_subagents_out() {
         ("2", EDIT_TOOL, PartStatus::Done),
         ("3", "slow", PartStatus::Done),
     ]);
-    assert!(!call.join().expect("batch thread").is_error);
+    let reply = call.join().expect("batch thread").output.as_text();
+    assert!(
+        reply.starts_with(&section(HOOKED_TOOL, "hooked:agent")),
+        "a reply that never moved keeps the plain header restore parses: {reply}"
+    );
 }
 
 /// A stopped batch lists what it cut short as cancelled, and what had

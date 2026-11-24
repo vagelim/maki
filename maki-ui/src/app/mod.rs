@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::OpenSession;
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
@@ -44,7 +45,7 @@ use crate::components::keybindings::key;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
-use crate::components::model_picker::{ModelPicker, ModelPickerAction};
+use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
@@ -67,8 +68,8 @@ use maki_agent::{
     AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf,
     SharedMessages, ToolPart,
 };
+use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
-use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BuiltinAction, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
@@ -80,11 +81,13 @@ use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
-use maki_storage::model::persist_thinking;
+use maki_storage::model::{persist_expanded_providers, persist_thinking};
+use maki_storage::sessions::StoredThinking;
 
 use crate::storage_writer::StorageWriter;
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
+use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
 use image_paste::PastedContent;
@@ -165,8 +168,6 @@ pub(crate) const ALREADY_TRUSTED_MSG: &str = "this folder is already trusted";
 pub(crate) const TRUSTED_VACANT_MSG: &str =
     "Trusted this folder, project answers are saved from now on";
 const TRUSTED_PREFIX: &str = "Trusted this folder: ";
-const PROVIDER_FOLDED_SUFFIX: &str = ": folded away";
-const PROVIDER_UNFOLDED_SUFFIX: &str = ": unfolded";
 const PACK_CHANGES_DECLINED: &str = "Package changes declined";
 pub(crate) const HELD_KEYS_DROPPED: &str =
     "Dropped the keys typed before a prompt opened, so they could not answer it";
@@ -541,7 +542,7 @@ pub struct App {
     background_deadline: Option<Instant>,
     pub(crate) queue: MessageQueue,
     recoverable_queue: Vec<String>,
-    pub answer_tx: Option<flume::Sender<String>>,
+    pub answer_tx: Option<UnboundedSender<String>>,
     /// Bumped whenever the host opens a prompt, see [`Self::open_prompt`].
     /// The plugin windows that need input count their own, see
     /// [`Self::prompts`].
@@ -573,15 +574,18 @@ pub struct App {
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
     pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
+    /// The model picked for this tab while its provider is still building.
+    /// Until it lands a run starts on the old one, so the status bar shows
+    /// both.
+    pub(crate) picking: Option<String>,
     pub(crate) shared_history: Option<SharedMessages>,
-    pub(crate) paste_rx: Vec<flume::Receiver<Result<PastedContent, String>>>,
-    pub(crate) mouse_paste_rx: Vec<flume::Receiver<Option<String>>>,
+    pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
+    pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     storage_writer: Arc<StorageWriter>,
     last_sent: Option<Sent>,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: EventHandle,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
@@ -623,6 +627,7 @@ impl App {
         session: OpenSession,
         storage: StateDir,
         available_models: Arc<ArcSwapOption<ModelList>>,
+        picker_memory: Arc<PickerMemory>,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         lua_command_reader: LuaCommandReader,
@@ -635,7 +640,6 @@ impl App {
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
-        model_policy: Arc<ModelPolicy>,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
         let state = SessionState::from_session(session, model, &storage);
@@ -653,7 +657,7 @@ impl App {
         input_box
             .buffer
             .set_rules(RuleSet::with_plugins(&input_rules));
-        let mut app = Self {
+        let app = Self {
             chats: vec![Chat::new(
                 state.session.id,
                 None,
@@ -671,7 +675,7 @@ impl App {
                 lua_command_reader,
             ),
             theme_picker: ThemePicker::new(),
-            model_picker: ModelPicker::new(available_models),
+            model_picker: ModelPicker::new(available_models).sharing(picker_memory),
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             rewind_picker: RewindPicker::new(),
@@ -710,6 +714,7 @@ impl App {
             storage,
             trust: TrustState::Inert,
             usage_slot: Arc::new(ArcSwapOption::empty()),
+            picking: None,
             shared_history: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
@@ -718,7 +723,6 @@ impl App {
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
-            model_policy: Arc::clone(&model_policy),
             lua_event_handle,
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
@@ -736,14 +740,6 @@ impl App {
             mailbox: None,
             restoring: Arc::new(AtomicBool::new(false)),
         };
-        app.model_picker.set_recents(
-            maki_storage::model::read_recents(&app.storage)
-                .into_iter()
-                .filter(|spec| model_policy.allows(spec))
-                .collect(),
-        );
-        app.model_picker
-            .set_collapsed(maki_storage::model::read_collapsed_providers(&app.storage));
         // The manager arrives forked from the prototype the process was
         // started with, so a tab that resumes or spawns blank runs on
         // `--yolo` until its own meta is read back here.
@@ -925,7 +921,7 @@ impl App {
     /// Stores the clamped value rather than the typed one, so the status bar
     /// can never read `off` on a model that is really sending minimal effort.
     ///
-    /// The value is also written to disk here, and only here: the next run
+    /// The value is also queued for disk here, and only here: the next run
     /// seeds its sessions from it (`SessionDefaults`), the same way the model
     /// is remembered. A clamp on model change is not the user's choice, so it
     /// does not overwrite the file.
@@ -942,7 +938,9 @@ impl App {
             .map_err(str::to_owned)?
             .clamped(&self.state.model);
         self.state.pending_thinking = None;
-        persist_thinking(&self.storage, self.state.thinking.into());
+        let stored = StoredThinking::from(self.state.thinking);
+        self.storage_writer
+            .persist(move |dir| persist_thinking(dir, stored));
         Ok(self.state.thinking)
     }
 
@@ -1210,14 +1208,6 @@ impl App {
         self.announced_input = now;
     }
 
-    pub(crate) fn record_recent_model(&mut self, spec: &str) {
-        let recents = maki_storage::model::push_recent(&self.storage, spec)
-            .into_iter()
-            .filter(|spec| self.model_policy.allows(spec))
-            .collect();
-        self.model_picker.set_recents(recents);
-    }
-
     pub(crate) fn flash(&mut self, msg: String) {
         self.status_bar.flash(msg);
     }
@@ -1314,7 +1304,7 @@ impl App {
             .and_then(|id| self.chat_of_task(id).ok())
             .unwrap_or(MAIN_CHAT);
         if let Some(tx) = self.answer_channel(idx) {
-            let _ = tx.try_send(answer);
+            let _ = tx.send(answer);
         }
     }
 
@@ -1323,7 +1313,7 @@ impl App {
     /// nobody to ask, so its run fails rather than park, and its caller hears.
     /// A finished chat has no run left to answer, and the turn's channel is
     /// not its to borrow.
-    fn answer_channel(&self, idx: usize) -> Option<&flume::Sender<String>> {
+    fn answer_channel(&self, idx: usize) -> Option<&UnboundedSender<String>> {
         let chat = &self.chats[idx];
         if chat.is_finished() {
             return None;
@@ -1350,7 +1340,7 @@ impl App {
             if mem::take(&mut self.chats[idx].auth_parked)
                 && let Some(tx) = self.answer_channel(idx)
             {
-                let _ = tx.try_send(String::new());
+                let _ = tx.send(String::new());
             }
         }
     }
@@ -1593,32 +1583,24 @@ impl App {
                     vec![Action::UnassignTier(spec, tier)]
                 }
                 // Saved right here instead of going through an `Action`. A fold
-                // only changes how the picker looks, and the state dir lives here.
-                ModelPickerAction::Collapse(slug, folded) => {
-                    maki_storage::model::persist_collapsed_providers(
-                        &self.storage,
-                        self.model_picker.collapsed_providers(),
-                    );
-                    let suffix = if folded {
-                        PROVIDER_FOLDED_SUFFIX
-                    } else {
-                        PROVIDER_UNFOLDED_SUFFIX
-                    };
-                    self.flash(format!("{slug}{suffix}"));
+                // only changes how the picker looks, and the writer lives here.
+                ModelPickerAction::Folded => {
+                    let slugs = self.model_picker.expanded_providers();
+                    self.storage_writer
+                        .persist(move |dir| persist_expanded_providers(dir, &slugs));
                     vec![]
+                }
+                ModelPickerAction::Login(slug) => {
+                    self.model_picker.close();
+                    let action = self.login_picker.open_for(self.storage.clone(), &slug);
+                    self.handle_login_picker_action(action)
                 }
                 ModelPickerAction::Close => vec![],
             }),
-            KeyboardOwner::LoginPicker => Some(match self.login_picker.handle_key(key) {
-                LoginPickerAction::Consumed => vec![],
-                LoginPickerAction::Close => vec![],
-                LoginPickerAction::Authenticated { model_spec } => {
-                    vec![Action::ChangeModel(model_spec), Action::RefreshModels]
-                }
-                LoginPickerAction::Configured { slug } => {
-                    vec![Action::RefreshProvider { slug }, Action::RefreshModels]
-                }
-            }),
+            KeyboardOwner::LoginPicker => {
+                let action = self.login_picker.handle_key(key);
+                Some(self.handle_login_picker_action(action))
+            }
             KeyboardOwner::McpPicker => Some(match self.mcp_picker.handle_key(key) {
                 McpPickerAction::Consumed => vec![],
                 McpPickerAction::Toggle {
@@ -1647,6 +1629,33 @@ impl App {
                         Some(vec![])
                     }
                 }
+            }
+        }
+    }
+
+    /// Both ways into the login picker — its own keys, and Enter on a model
+    /// picker row — land here, so the keys page always leaves as an `Action`.
+    fn handle_login_picker_action(&mut self, action: LoginPickerAction) -> Vec<Action> {
+        match action {
+            LoginPickerAction::Consumed => vec![],
+            LoginPickerAction::Close => vec![],
+            LoginPickerAction::OpenUrl(url) => vec![Action::OpenUrl(url)],
+            LoginPickerAction::Authenticated {
+                model_spec,
+                slug,
+                url_changed,
+            } => {
+                let mut actions = if url_changed {
+                    vec![Action::RefreshProvider { slug }]
+                } else {
+                    vec![]
+                };
+                actions.push(Action::ChangeModel(model_spec));
+                actions.push(Action::RefreshModels);
+                actions
+            }
+            LoginPickerAction::Configured { slug } => {
+                vec![Action::RefreshProvider { slug }, Action::RefreshModels]
             }
         }
     }
