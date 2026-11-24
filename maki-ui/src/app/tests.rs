@@ -5537,6 +5537,30 @@ fn slash_noncommand_sends_as_prompt() {
     assert!(actions.iter().any(|a| matches!(a, Action::SendMessage(..))));
 }
 
+#[test]
+fn acp_rejects_history_controls_without_changing_transcript() {
+    let mut app = build_rewind_app();
+    app.state.model = Model::acp_agent();
+    let before = app.state.session.messages().to_vec();
+    assert!(app.open_rewind_picker().is_empty());
+    assert!(!app.rewind_picker.is_open());
+    assert!(app.rewind_to(rewind_to_second_turn()).is_empty());
+    assert!(app.fork_to(rewind_to_second_turn()).is_empty());
+    assert!(type_and_submit(&mut app, "/fork").is_empty());
+    assert_eq!(app.state.session.messages(), before);
+}
+
+#[test_case("!echo unsafe" ; "visible_shell")]
+#[test_case("!!echo unsafe" ; "hidden_shell")]
+fn acp_rejects_shell_before_execution_and_still_accepts_text(text: &str) {
+    let mut app = test_app();
+    app.state.model = Model::acp_agent();
+    assert!(type_and_submit(&mut app, text).is_empty());
+    assert!(app.shell.active_ids().is_empty());
+    assert!(app.shell.drain_results().is_empty());
+    assert!(type_and_submit(&mut app, "hello").iter().any(|action| matches!(action, Action::SendMessage(_))));
+}
+
 fn build_rewind_app() -> App {
     let mut app = test_app();
     seed_rewind_session(app.state.session_mut());

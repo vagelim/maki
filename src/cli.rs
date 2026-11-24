@@ -99,6 +99,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub model: Option<String>,
 
+    /// Run the official agy ACP agent instead of the native agent (interactive TUI only)
+    #[arg(long, value_parser = ["agy"], conflicts_with_all = ["model", "print", "images", "thinking", "max_turns", "max_budget_usd", "system_prompt", "append_system_prompt", "yolo", "allowed_tools", "disallowed_tools", "permission_mode", "tools", "mcp_config", "fallback_model", "effort", "max_thinking_tokens", "strict_mcp_config", "add_dir", "betas", "json_schema", "permission_prompt_tool"])]
+    pub acp_agent: Option<String>,
+
     /// Include full turn-by-turn messages in --print output
     #[arg(long)]
     pub verbose: bool,
@@ -368,6 +372,13 @@ impl Cli {
     /// are without checking again which path it is on.
     pub fn check_run_path_flags(&self) -> Result<(), UnsupportedFlag> {
         let path = self.run_path();
+        if self.acp_agent.is_some() && path != RunPath::Tui {
+            return Err(UnsupportedFlag {
+                flag: "--acp-agent",
+                path,
+                supported: "interactive TUI".into(),
+            });
+        }
         let Some(flag) = self
             .scoped_flags()
             .into_iter()
@@ -604,6 +615,7 @@ mod tests {
     const UNGUARDED_FLAGS: &[&str] = &[
         "print",
         "model",
+        "acp-agent",
         "verbose",
         "continue",
         "resume",
@@ -622,6 +634,19 @@ mod tests {
         "include-partial-messages",
         "background-timeout",
     ];
+
+    #[test]
+    fn acp_agent_is_explicit_and_rejects_native_cli_controls() {
+        assert!(Cli::try_parse_from(["maki", "--acp-agent", "agy"]).is_ok());
+        assert!(Cli::try_parse_from(["maki", "--acp-agent", "other"]).is_err());
+        for flag in ["--print", "--yolo"] {
+            assert!(Cli::try_parse_from(["maki", "--acp-agent", "agy", flag]).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["maki", "--acp-agent", "agy", "--model", "anthropic/test"])
+                .is_err()
+        );
+    }
 
     #[test_case("Read", "read")]
     #[test_case("Bash", "bash")]

@@ -1126,6 +1126,7 @@ impl EventPump {
             | AgentEvent::AutoCompacting { .. }
             | AgentEvent::CompactionStarted
             | AgentEvent::CompactionDone { .. }
+            | AgentEvent::AcpPermissionRequest { .. }
             | AgentEvent::AuthRequired
             | AgentEvent::AllowedByPlugin { .. }
             | AgentEvent::SubagentHistory { .. }

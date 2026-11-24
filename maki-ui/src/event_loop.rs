@@ -119,6 +119,7 @@ pub(crate) struct ShutdownReport {
 }
 
 pub struct EventLoopParams {
+    pub acp_agent: bool,
     pub model: Model,
     pub needs_login: bool,
     pub commands: Vec<CustomCommand>,
@@ -469,6 +470,7 @@ impl SessionRuntime {
 
 /// Everything needed to bring up a new session runtime after startup.
 struct SpawnCtx {
+    acp_agent: bool,
     storage: StateDir,
     config: AgentConfig,
     ui_config: UiConfig,
@@ -517,6 +519,7 @@ impl SpawnCtx {
             &permissions,
             self.lua_event_handle.clone(),
             AgentDeps {
+                acp_agent: self.acp_agent,
                 mcp_handle: self.mcp_handle.clone(),
                 mcp_config_errors: self.mcp_config_errors.clone(),
                 timeouts: self.timeouts,
@@ -862,16 +865,20 @@ fn fetch_models(
     })
 }
 
-fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
+fn spawn_model_fetch(policy: Arc<ModelPolicy>, acp_agent: bool) -> BackgroundModels {
     let available: Arc<ArcSwapOption<ModelList>> = Arc::new(ArcSwapOption::empty());
     let (warn_tx, warn_rx) = unbounded_channel::<String>();
     let models_fetched = Arc::new(Notify::new());
-    let task = AbortOnDropHandle::new(fetch_models(
-        Arc::clone(&available),
-        policy,
-        warn_tx.clone(),
-        Arc::clone(&models_fetched),
-    ));
+    let task = if acp_agent {
+        AbortOnDropHandle::new(tokio::spawn(async {}))
+    } else {
+        AbortOnDropHandle::new(fetch_models(
+            Arc::clone(&available),
+            policy,
+            warn_tx.clone(),
+            Arc::clone(&models_fetched),
+        ))
+    };
     BackgroundModels {
         available,
         warn_rx,
@@ -887,6 +894,7 @@ impl<'t> EventLoop<'t> {
         params: EventLoopParams,
     ) -> Result<Self> {
         let EventLoopParams {
+            acp_agent,
             mut model,
             needs_login,
             commands,
@@ -917,6 +925,11 @@ impl<'t> EventLoop<'t> {
             handed_over,
             host_prompt,
         } = params;
+        if acp_agent {
+            for open in &sessions {
+                crate::agent::acp::validate_session(&open.session)?;
+            }
+        }
         // Apply the config theme before the warmup thread spawns, or warmup
         // could bake the syntax palette from the old theme. It is not
         // persisted, so the user's saved pick survives.
@@ -939,9 +952,15 @@ impl<'t> EventLoop<'t> {
         });
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let (mcp_handle, mcp_config_errors) = mcp::start(&cwd, project_config).await;
+        let (mcp_handle, mcp_config_errors) = if acp_agent {
+            (None, McpConfigErrors::new(cwd.clone()))
+        } else {
+            mcp::start(&cwd, project_config).await
+        };
 
-        let provider: Arc<dyn Provider> = if needs_login {
+        let provider: Arc<dyn Provider> = if acp_agent {
+            Arc::new(maki_providers::provider::UnconfiguredProvider)
+        } else if needs_login {
             Arc::from(maki_providers::provider::from_model_fallback(
                 &mut model, timeouts,
             ))
@@ -953,7 +972,7 @@ impl<'t> EventLoop<'t> {
             provider,
         });
         let mut slots = ModelSlots::new(startup_slot, Arc::clone(&model_policy), timeouts);
-        let bg = spawn_model_fetch(Arc::clone(&model_policy));
+        let bg = spawn_model_fetch(Arc::clone(&model_policy), acp_agent);
         let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
@@ -964,6 +983,7 @@ impl<'t> EventLoop<'t> {
             .collect();
         let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
         let ctx = SpawnCtx {
+            acp_agent,
             storage,
             config,
             ui_config,
@@ -989,7 +1009,11 @@ impl<'t> EventLoop<'t> {
         let mut runtimes: Vec<SessionRuntime> = sessions
             .into_iter()
             .map(|open| {
-                let (slot, reason) = slots.get_or_fallback(&open.session.model);
+                let (slot, reason) = if acp_agent {
+                    (slots.get_or_fallback("acp/agy").0, None)
+                } else {
+                    slots.get_or_fallback(&open.session.model)
+                };
                 let mut rt = ctx.spawn_runtime(open, slot);
                 if let Some(reason) = reason {
                     rt.app.flash(reason);
@@ -1857,6 +1881,10 @@ impl<'t> EventLoop<'t> {
     /// Lua acts on the focused session, the same target the model picker
     /// writes to.
     fn handle_model_request(&mut self, req: ModelRequest, reply_tx: oneshot::Sender<UiReply>) {
+        if self.ctx.acp_agent {
+            let _ = reply_tx.send(Err("Native model controls are unsupported with ACP".into()));
+            return;
+        }
         let reply = match req {
             ModelRequest::Get => Ok(self.focused_app().model_state()),
             ModelRequest::Available => {
@@ -2126,6 +2154,17 @@ impl<'t> EventLoop<'t> {
     fn finish_open(&mut self, answer: Option<Box<OpenedSession>>) {
         match answer.map(|answer| *answer) {
             Some(OpenedSession(focus, Ok(open))) => {
+                if self.ctx.acp_agent {
+                    if let Err(error) = crate::agent::acp::validate_session(&open.session) {
+                        let _ = focus.reply_tx.send(Err(error.to_string()));
+                        self.next_focus();
+                        return;
+                    }
+                    let slot = self.slots.get_or_fallback("acp/agy").0;
+                    self.show_opened(open, focus, slot, None);
+                    self.next_focus();
+                    return;
+                }
                 let spec = open.session.model.clone();
                 return self.wait_for_slot(spec, Wanted::Open(focus, open));
             }
@@ -2424,6 +2463,29 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_action(&mut self, idx: usize, action: Action) {
+        if self.ctx.acp_agent
+            && matches!(
+                &action,
+                Action::ChangeModel(_)
+                    | Action::RefreshProvider { .. }
+                    | Action::RefreshModels
+                    | Action::RefreshUsage
+                    | Action::AssignTier(..)
+                    | Action::UnassignTier(..)
+                    | Action::Compact(_)
+                    | Action::ToggleMcp(..)
+                    | Action::Btw(_)
+                    | Action::PreparePack(_)
+                    | Action::OpenFork(_)
+                    | Action::ShellCommand { .. }
+                    | Action::RestartAgent(_) if !matches!(&action, Action::RestartAgent(history) if history.is_empty())
+            )
+        {
+            self.sessions[idx]
+                .app
+                .flash("This native control is unsupported with --acp-agent agy".to_owned());
+            return;
+        }
         match action {
             Action::SendMessage(input) => {
                 let rt = &mut self.sessions[idx];

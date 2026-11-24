@@ -646,6 +646,10 @@ impl App {
     }
 
     fn fork_session_with(&mut self, adjust: impl FnOnce(&mut AppSession)) -> Vec<Action> {
+        if self.state.model.provider.as_ref() == "acp" {
+            self.flash("Rewind and fork are unsupported with ACP; start a fresh session".into());
+            return vec![];
+        }
         // The last frame's snapshot still has `/fork` in the input box, and it
         // can miss what the agent wrote since, so take a fresh one.
         self.checkpoint_now();
@@ -677,6 +681,10 @@ impl App {
     }
 
     pub(super) fn open_rewind_picker(&mut self) -> Vec<Action> {
+        if self.state.model.provider.as_ref() == "acp" {
+            self.flash("Rewind and fork are unsupported with ACP; start a fresh session".into());
+            return vec![];
+        }
         let running = self.background_task_names();
         match self
             .rewind_picker
@@ -697,6 +705,10 @@ impl App {
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge.
     pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+        if self.state.model.provider.as_ref() == "acp" {
+            self.flash("Rewind and fork are unsupported with ACP; start a fresh session".into());
+            return vec![];
+        }
         let messages = self.state.session.messages();
         if let Some(mailbox) = self.live_mailbox() {
             for id in mailbox.unsettled() {

@@ -175,8 +175,11 @@ async fn build_stack(
     let commands = discover_commands(cli.no_commands, launch.cwd);
 
     setup::remember_thinking(&mut config.session_defaults, launch.storage);
-    let model_result =
-        setup::resolve_model(cli.model.as_deref(), &config.provider, launch.storage).await;
+    let model_result = if cli.acp_agent.is_some() {
+        Ok((Model::acp_agent(), None))
+    } else {
+        setup::resolve_model(cli.model.as_deref(), &config.provider, launch.storage).await
+    };
     let (model, needs_login) = match (model_result, fallback_model) {
         (Ok((m, warning)), _) => {
             warnings.extend(warning);
@@ -476,6 +479,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
 
         let outcome = maki_ui::run(
             maki_ui::EventLoopParams {
+                acp_agent: cli.acp_agent.is_some(),
                 // The startup default only (`--model`, then last-used, then
                 // config). It seeds `ModelSlots` and catches a session whose
                 // model will not resolve. Otherwise each tab runs on its own

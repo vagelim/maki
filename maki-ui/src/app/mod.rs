@@ -1751,6 +1751,18 @@ impl App {
     }
 
     fn run_builtin_action(&mut self, action: BuiltinAction) -> (bool, Vec<Action>) {
+        if self.state.model.provider.as_ref() == "acp"
+            && matches!(
+                action,
+                BuiltinAction::PlanToggle
+                    | BuiltinAction::PlanEditor
+                    | BuiltinAction::ModelPicker
+                    | BuiltinAction::Background
+            )
+        {
+            self.flash("This native control is unsupported with --acp-agent agy".into());
+            return (true, vec![]);
+        }
         let handled = match action {
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.state.session.cwd);
@@ -2448,6 +2460,10 @@ impl App {
     }
 
     fn run_shell_line(&mut self, prefix: ShellPrefix) -> Vec<Action> {
+        if self.state.model.provider.as_ref() == "acp" {
+            self.flash("Shell commands are unsupported with ACP".into());
+            return vec![];
+        }
         // The shell belongs to the session, not to the subagent being watched,
         // so the main chat comes to front where the output lands.
         self.set_active_chat(MAIN_CHAT);

@@ -413,6 +413,9 @@ impl App {
                     );
                 });
             }
+            AgentEvent::AcpPermissionRequest { id, title, options } => {
+                self.open_prompt(|app| app.permission_prompt.push_acp(id, title, options));
+            }
             AgentEvent::AuthRequired => self.park_for_auth(chat_idx),
             event => return Some(event),
         }

@@ -85,6 +85,9 @@ impl ModelSlots {
     /// Building reads credentials and `providers.toml` and can run a child
     /// process, so only startup, which has nothing to draw yet, builds here.
     fn try_get(&mut self, spec: &str) -> Result<Arc<ModelSlot>, String> {
+        if self.fallback.model.provider.as_ref() == "acp" {
+            return Ok(Arc::clone(&self.fallback));
+        }
         if let Some(slot) = self.get(spec) {
             return Ok(slot);
         }
@@ -115,6 +118,11 @@ impl ModelSlots {
     /// Starts a build of `spec` off the loop unless it has a slot or a build
     /// already. [`Self::next_built`] says when it is done.
     pub(crate) fn request(&mut self, spec: &str) {
+        if self.fallback.model.provider.as_ref() == "acp" {
+            self.built
+                .insert(spec.to_owned(), Arc::clone(&self.fallback));
+            return;
+        }
         if self.built.contains_key(spec)
             || self
                 .in_flight

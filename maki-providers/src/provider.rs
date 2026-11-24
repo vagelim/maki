@@ -151,7 +151,7 @@ pub fn from_model_fallback(model: &mut Model, timeouts: Timeouts) -> Box<dyn Pro
     }
 }
 
-struct UnconfiguredProvider;
+pub struct UnconfiguredProvider;
 
 const NOT_CONFIGURED: &str = "no provider configured: run /login or `maki auth login`";
 

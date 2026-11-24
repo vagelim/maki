@@ -154,6 +154,7 @@ struct Request {
     /// Set when a plugin escalated the call, so the user sees why they are
     /// asked about a call their rules might have let through.
     reason: Option<String>,
+    acp_options: Option<Vec<(String, String)>>,
 }
 
 /// An answer carries the ask it settles: the agent only accepts one naming the
@@ -235,7 +236,22 @@ impl PermissionPrompt {
             allow_scopes,
             project_answers,
             reason,
+            acp_options: None,
         });
+    }
+
+    pub fn push_acp(&mut self, id: String, title: String, options: Vec<(String, String)>) {
+        self.push(
+            id,
+            ToolKey::parse("acp").expect("valid ACP tool name"),
+            vec![],
+            None,
+            ProjectAnswers::SessionOnly,
+            Some(title),
+        );
+        if let Some(request) = self.queue.back_mut() {
+            request.acp_options = Some(options);
+        }
     }
 
     fn reset_entry(&mut self) {
@@ -275,6 +291,22 @@ impl PermissionPrompt {
     fn key_answer(&mut self, key: KeyEvent) -> Option<PermissionAnswer> {
         if !self.is_open() {
             return None;
+        }
+        if let Some(options) = self
+            .queue
+            .front()
+            .and_then(|request| request.acp_options.as_ref())
+        {
+            return match key.code {
+                KeyCode::Esc => Some(PermissionAnswer::Deny),
+                KeyCode::Char('c') if is_ctrl(&key) => Some(PermissionAnswer::Deny),
+                KeyCode::Char(digit) => digit
+                    .to_digit(10)
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|n| options.get(n as usize))
+                    .map(|(id, _)| PermissionAnswer::DenyWithGuidance(id.clone())),
+                _ => None,
+            };
         }
         let (state, buffer) = (&mut self.state, &mut self.buffer);
         if is_ctrl(&key) && key.code == KeyCode::Char('c') {
@@ -379,6 +411,21 @@ impl PermissionPrompt {
         else {
             return (vec![], None);
         };
+        if let Some(options) = self
+            .queue
+            .front()
+            .and_then(|request| request.acp_options.as_ref())
+        {
+            let mut lines = vec![Line::raw(reason.clone().unwrap_or_default())];
+            lines.extend(
+                options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, label))| Line::raw(format!("  {}  {}", index + 1, label))),
+            );
+            lines.push(Line::raw("  Esc / Ctrl+C  Cancel (no option selected)"));
+            return (lines, None);
+        }
         let (state, buffer) = (&self.state, &self.buffer);
         let t = theme::current();
         let label_style = t.tool_dim;
@@ -543,6 +590,32 @@ mod tests {
         ProjectAnswers, PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
         UNTRUSTED_NOTICE,
     };
+
+    #[test]
+    fn acp_options_preserve_reject_id_and_escape_cancels() {
+        let mut prompt = PermissionPrompt::new();
+        prompt.push_acp(
+            "ask".into(),
+            "Write".into(),
+            vec![("reject".into(), "Never".into())],
+        );
+        let answer = prompt
+            .handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(
+            answer.answer,
+            PermissionAnswer::DenyWithGuidance("reject".into())
+        );
+        prompt.push_acp(
+            "ask2".into(),
+            "Write".into(),
+            vec![("allow".into(), "Once".into())],
+        );
+        let answer = prompt
+            .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(answer.answer, PermissionAnswer::Deny);
+    }
 
     const MAIN_ID: &str = "id";
     const SUB_ID: &str = "id-2";

@@ -48,6 +48,27 @@ impl App {
     /// {depth} is the `maki.api.run_command` hop count, forwarded to a Lua
     /// handler so an alias cycle keeps counting. 0 when the user typed it.
     pub(super) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
+        if self.state.model.provider.as_ref() == "acp"
+            && matches!(
+                cmd.name.as_str(),
+                "/compact"
+                    | "/fork"
+                    | "/usage"
+                    | "/btw"
+                    | "/model"
+                    | "/fast"
+                    | "/thinking"
+                    | "/workflow"
+                    | "/yolo"
+                    | "/plan"
+                    | "/login"
+                    | "/mcp"
+                    | "/pack"
+            )
+        {
+            self.flash("This native command is unsupported with --acp-agent agy".into());
+            return vec![];
+        }
         match cmd.name.as_str() {
             "/compact" => {
                 let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());

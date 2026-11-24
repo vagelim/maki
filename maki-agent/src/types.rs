@@ -803,6 +803,11 @@ pub enum AgentEvent {
         id: String,
         plugin: String,
     },
+    AcpPermissionRequest {
+        id: String,
+        title: String,
+        options: Vec<(String, String)>,
+    },
     AuthRequired,
     Nudge,
     /// One line for the user about something the host did that the transcript

@@ -686,6 +686,27 @@ pub struct Model {
 }
 
 impl Model {
+    pub fn acp_agent() -> Self {
+        Self {
+            id: "agy".into(),
+            provider: Arc::from("acp"),
+            tier: ModelTier::default(),
+            family: ModelFamily::Generic,
+            supports_tool_examples_override: Some(false),
+            thinking_override: Some(ThinkingSupport::No),
+            supports_vision_override: Some(false),
+            supports_fast_override: Some(FastSupport::Unsupported),
+            pricing: ModelPricing::default(),
+            subsidised_by: None,
+            discovered_free: false,
+            max_output_tokens: None,
+            turn_output_tokens: None,
+            context_window: 0,
+            thinking_fields: None,
+            sources: FactSources::default(),
+        }
+    }
+
     /// Authored fields only describe picker choices when the selected request
     /// path consumes them. Native bases may select different endpoint formats.
     pub(crate) fn effective_thinking_fields(&self) -> Option<(&ThinkingFields, ThinkingFallback)> {

@@ -1,3 +1,4 @@
+pub(super) mod acp;
 mod agent_loop;
 pub(crate) mod model_slots;
 mod run_cancels;
@@ -49,6 +50,7 @@ pub(crate) enum Respawn {
 /// loop and shut down at exit, so a respawn hands these on as they are.
 #[derive(Clone)]
 pub(crate) struct AgentDeps {
+    pub(crate) acp_agent: bool,
     pub(crate) mcp_handle: Option<McpHandle>,
     pub(crate) mcp_config_errors: McpConfigErrors,
     pub(crate) timeouts: Timeouts,
@@ -282,30 +284,35 @@ fn spawn_agent_internal(
 
     let provider = Arc::clone(&seed.model_slot.load().provider);
 
-    let agent_loop = AgentLoop::new(
-        seed,
-        resumed,
-        LoopEnds {
-            shared_history: Arc::clone(&shared_history),
-            agent_tx: agent_tx.clone(),
-            answer_rx,
-            queue: Arc::new(queue_rx),
-            notify_rx,
-            cancels: Arc::clone(&cancels),
-            mailbox: mailbox.clone(),
-            subagent_cancels: Arc::clone(&subagent_cancels),
-        },
-        lua_handle,
-        Arc::clone(&deps.host_prompt),
-    );
-    let task = AbortOnDropHandle::new(tokio::spawn(async move {
-        // A loop respawned after a login runs on the new credentials from
-        // its first request on.
-        if reload_auth && let Err(e) = provider.reload_auth().await {
-            warn!(error = %e, "failed to reload auth, continuing with existing credentials");
-        }
-        agent_loop.run().await;
-    }));
+    let ends = LoopEnds {
+        shared_history: Arc::clone(&shared_history),
+        agent_tx: agent_tx.clone(),
+        answer_rx,
+        queue: Arc::new(queue_rx),
+        notify_rx,
+        cancels: Arc::clone(&cancels),
+        mailbox: mailbox.clone(),
+        subagent_cancels: Arc::clone(&subagent_cancels),
+    };
+    let task = if deps.acp_agent {
+        AbortOnDropHandle::new(tokio::spawn(acp::run(resumed, ends)))
+    } else {
+        let agent_loop = AgentLoop::new(
+            seed,
+            resumed,
+            ends,
+            lua_handle,
+            Arc::clone(&deps.host_prompt),
+        );
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            // A loop respawned after a login runs on the new credentials from
+            // its first request on.
+            if reload_auth && let Err(e) = provider.reload_auth().await {
+                warn!(error = %e, "failed to reload auth, continuing with existing credentials");
+            }
+            agent_loop.run().await;
+        }))
+    };
 
     AgentHandles {
         agent_rx,
@@ -426,6 +433,7 @@ mod tests {
 
     fn test_deps() -> AgentDeps {
         AgentDeps {
+            acp_agent: false,
             mcp_handle: None,
             mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
             timeouts: Timeouts::default(),
