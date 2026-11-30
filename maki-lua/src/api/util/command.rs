@@ -696,6 +696,8 @@ pub enum BuiltinAction {
     PopQueue,
     PrevChat,
     NextChat,
+    PrevUserTurn,
+    NextUserTurn,
     ModelPicker,
     InputRaw,
     Undo,
@@ -732,6 +734,8 @@ impl BuiltinAction {
             | Self::EditInput
             | Self::PrevChat
             | Self::NextChat
+            | Self::PrevUserTurn
+            | Self::NextUserTurn
             | Self::ModelPicker
             | Self::InputRaw => &[],
             Self::PopQueue => &[Permission::SessionWrite],
@@ -1002,6 +1006,14 @@ mod tests {
             .filter(|c| c.plugin.as_ref() == "plugA")
             .collect();
         assert_eq!(plug_a_cmds.len(), 2);
+    }
+
+    #[test_case("prev_user_turn", BuiltinAction::PrevUserTurn)]
+    #[test_case("next_user_turn", BuiltinAction::NextUserTurn)]
+    fn user_turn_actions_are_permission_free(name: &str, action: BuiltinAction) {
+        assert_eq!(name.parse::<BuiltinAction>(), Ok(action));
+        assert!(action.needs().is_empty());
+        assert!(!action.changes_input());
     }
 
     #[test]
