@@ -47,7 +47,7 @@ Read a file. Returns contents with line numbers (1-indexed).
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
-| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the first line. Negative counts from the end: -20 starts at the 20th line from the end. |
+| `offset` | integer | no | Line number to start from (1-indexed, default 1). Negative counts from the end: -20 starts at the 20th line from the end. |
 | `path` | string | yes | Absolute path to the file |
 
 ### `write` {#write}
@@ -134,7 +134,9 @@ Search file contents using regex.
 |-----------|------|----------|---------|-------------|
 | `context_after` | integer | no |  | Context lines after match |
 | `context_before` | integer | no |  | Context lines before match |
-| `include` | string | no |  | File glob filter (e.g. *.c) |
+| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
+| `exclude` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
+| `include` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
 | `limit` | integer | no |  | Max match groups to return |
 | `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Regex pattern |
@@ -256,7 +258,7 @@ Persistent, project-scoped scratchpad for learnings, patterns, decisions, and go
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create/overwrite `path` with `content`; optional `tags`.<br>- `delete`: `path`. |
-| `content` | string | no | Body for write (frontmatter added automatically). |
+| `content` | string | no | Body for write. Tags go in `tags`. Never include frontmatter. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
 | `tags` | array | no | snake_case tags. Filter for list/read; assigned on write (defaults to filename stem). |
 

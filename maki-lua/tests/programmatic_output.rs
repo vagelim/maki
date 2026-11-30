@@ -41,6 +41,10 @@ const TOOLS: &[&str] = &[
 const NO_OUTPUT: &str = "(no output)";
 const GREP_NOTE_TWO_LEFT: &str = "[limit of 1 reached, 2 more match groups from 2 files not shown]";
 const GREP_NOTE_ONE_LEFT: &str = "[limit of 1 reached, 1 more match group from 1 file not shown]";
+const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end is not in the file. Use read with limit=1 on a line for more of it]";
+const GREP_COUNT_TOTAL: &str = "2 matching lines in 1 file";
+const GREP_COUNT_FILE: &str = "a.rs: 2";
+const GREP_COUNT_EXCLUDED_TOTAL: &str = "1 matching line in 1 file";
 const GREP_FILES: &[&str] = &["a.rs", "b.toml", "c.md"];
 const MODEL_BYTES: usize = 1024;
 const MODEL_LINES: usize = 8;
@@ -251,6 +255,20 @@ fn python_grep_preserves_match_and_context_text() {
     assert!(!model_output.contains("needle-end"));
 }
 
+#[test]
+fn grep_tells_the_model_which_lines_it_cut() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grep.txt");
+    fs::write(
+        &path,
+        format!("needle\n{}needle\n", "m".repeat(MODEL_BYTES)),
+    )
+    .unwrap();
+    let model_output = run(&ctx, "grep", json!({ "pattern": "needle", "path": path })).unwrap();
+    assert!(model_output.ends_with(GREP_NOTE_ONE_CUT), "{model_output}");
+}
+
 #[test_case::test_case(3, 1, GREP_NOTE_TWO_LEFT ; "plural")]
 #[test_case::test_case(2, 1, GREP_NOTE_ONE_LEFT ; "singular")]
 #[test_case::test_case(3, 0, GREP_NOTE_TWO_LEFT ; "zero_limit_still_shows_one")]
@@ -264,6 +282,33 @@ fn grep_tells_the_model_what_the_limit_cut(files: usize, limit: i64, expected: &
         "include": "*.{rs,toml,md}", "limit": limit });
     let model_output = run(&ctx, "grep", input).unwrap();
     assert!(model_output.ends_with(expected), "{model_output}");
+}
+
+#[test_case::test_case(false, "needle one" ; "lines")]
+#[test_case::test_case(true, GREP_COUNT_EXCLUDED_TOTAL ; "count")]
+fn grep_exclude_drops_matching_lines(count: bool, expected: &str) {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "needle one\n// needle two\n").unwrap();
+    let input = json!({ "pattern": "needle", "path": dir.path(),
+        "exclude": r"^\s*//", "count": count });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    assert!(model_output.contains(expected), "{model_output}");
+    assert!(!model_output.contains("two"), "{model_output}");
+}
+
+#[test]
+fn grep_count_returns_counts_without_the_matching_lines() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "needle one\nhay\nneedle two\n").unwrap();
+    fs::write(dir.path().join("b.rs"), "hay\n").unwrap();
+    let input = json!({ "pattern": "needle", "path": dir.path(), "count": true });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    let (total, files) = model_output.split_once('\n').unwrap();
+    assert_eq!(total, GREP_COUNT_TOTAL);
+    assert!(files.ends_with(GREP_COUNT_FILE), "{model_output}");
+    assert!(!model_output.contains("needle"), "{model_output}");
 }
 
 #[test]
