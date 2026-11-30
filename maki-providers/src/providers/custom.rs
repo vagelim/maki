@@ -62,7 +62,7 @@ pub fn base_spec(slug: &str) -> Option<&'static ProviderSpec> {
 fn entry_base(def: &ProviderDef) -> Option<&'static ProviderSpec> {
     match def.profile_of.as_deref() {
         Some(base) => ProviderRegistry::get(base),
-        None => protocol_spec(def.protocol?),
+        None => Some(protocol_spec(def.protocol?)),
     }
 }
 

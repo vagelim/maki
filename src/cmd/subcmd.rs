@@ -211,7 +211,12 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
     });
     for (slug, def) in custom {
         let display = def.display_name.clone().unwrap_or_else(|| slug.clone());
-        rows.push((mark(saved(slug) || load_tokens(storage, slug).is_some()), slug.clone(), display, None));
+        rows.push((
+            mark(saved(slug) || load_tokens(storage, slug).is_some()),
+            slug.clone(),
+            display,
+            None,
+        ));
     }
     for cat in catalog_providers() {
         let (slug, display) = (cat.slug.clone(), cat.display_name.clone());

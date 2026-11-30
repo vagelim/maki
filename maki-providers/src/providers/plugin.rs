@@ -396,14 +396,17 @@ fn honours_build_body(target: Target) -> bool {
     }
 }
 
-/// The `openai` table is the chat codec's own vocabulary. The responses codec
-/// spells neither effort nor extra body the same way, so it is refused there
-/// rather than half honoured.
-fn honours_openai_wire(target: Target) -> bool {
+fn honours_openai_wire(target: Target, wire: &OpenAiWire) -> bool {
     match target {
         Target::Codec(Protocol::Openai) => true,
-        Target::Codec(Protocol::OpenaiResponses | Protocol::Anthropic | Protocol::Google)
-        | Target::Base(_) => false,
+        Target::Codec(Protocol::OpenaiResponses) => {
+            wire.max_tokens_field.is_none()
+                && wire.include_stream_usage.is_none()
+                && wire.thinking.is_none()
+                && wire.extra_body.is_none()
+                && wire.thinking_overrides.is_empty()
+        }
+        Target::Codec(Protocol::Anthropic | Protocol::Google) | Target::Base(_) => false,
     }
 }
 
@@ -713,7 +716,9 @@ fn target_of(decl: &ProviderDecl, hooks: &ProviderHooks) -> Result<Target, Regis
     if decl.system_prefix.is_some() && !honours_system_prefix(target) {
         return Err(unsupported(SYSTEM_PREFIX_OPTION));
     }
-    if decl.openai.is_some() && !honours_openai_wire(target) {
+    if let Some(wire) = &decl.openai
+        && !honours_openai_wire(target, wire)
+    {
         return Err(unsupported(OPENAI_OPTION));
     }
     let states_origin =
@@ -3080,7 +3085,34 @@ mod tests {
         reg.hooks.build_body = Some(Arc::new(PanicHook));
     }
 
-    /// The table the chat codec reads, on a codec that would read none of it.
+    #[test_case(serde_json::json!({}), true ; "empty")]
+    #[test_case(serde_json::json!({"session_id": {"body_field": "prompt_cache_key", "header": "x-session"}, "headers": {"x-client": "maki"}}), true ; "cache_carriers")]
+    #[test_case(serde_json::json!({"max_tokens_field": "max_tokens"}), false ; "max_tokens")]
+    #[test_case(serde_json::json!({"include_stream_usage": false}), false ; "stream_usage")]
+    #[test_case(serde_json::json!({"thinking": {"dialect": "standard"}}), false ; "thinking")]
+    #[test_case(serde_json::json!({"extra_body": {}}), false ; "extra_body")]
+    #[test_case(serde_json::json!({"thinking_overrides": {"model": "yes"}}), false ; "thinking_overrides")]
+    fn responses_wire_validation(options: Value, accepted: bool) {
+        let wire = serde_json::from_value(options).unwrap();
+        let decl = ProviderDecl {
+            codec: Some(Protocol::OpenaiResponses),
+            openai: Some(wire),
+            ..ProviderDecl::default()
+        };
+        let result = target_of(&decl, &ProviderHooks::default());
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(RegisterError::Unsupported {
+                    option: OPENAI_OPTION,
+                    ..
+                })
+            ));
+        }
+    }
+
     fn openai_wire_on_anthropic(reg: &mut Registration) {
         reg.decl.codec = Some(Protocol::Anthropic);
         reg.decl.openai = Some(OpenAiWire::default());

@@ -316,6 +316,168 @@ fn scroll_up_pins_viewport_during_streaming() {
     assert_eq!(panel.scroll, pinned);
 }
 
+fn user_turn_panel() -> MessagesPanel {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(DisplayRole::User, "first\n".repeat(8)));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        "answer\n".repeat(8),
+    ));
+    panel.tool_start(start("turn-tool", BASH_TOOL_NAME));
+    panel.tool_done(done("turn-tool"));
+    panel.push(DisplayMessage::new(DisplayRole::Notice, "notice".into()));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Thinking,
+        "thinking".into(),
+    ));
+    panel.push(DisplayMessage::new(DisplayRole::User, "second\n".repeat(8)));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        "tail\n".repeat(12),
+    ));
+    render(&mut panel, 80, 5);
+    panel
+}
+
+fn user_turn_positions(panel: &MessagesPanel) -> Vec<ScrollPos> {
+    panel
+        .cache
+        .segments()
+        .iter()
+        .enumerate()
+        .filter_map(|(seg, item)| {
+            matches!(panel.messages.get(item.msg_index?)?.role, DisplayRole::User)
+                .then_some(ScrollPos { seg, row: 0 })
+        })
+        .collect()
+}
+
+#[test_case(false ; "without_draw")]
+#[test_case(true ; "with_draw")]
+fn user_turn_navigation_repeats_and_skips_other_roles(draw: bool) {
+    let mut panel = user_turn_panel();
+    let turns = user_turn_positions(&panel);
+    assert_eq!(turns.len(), 2);
+    for target in turns.iter().rev() {
+        assert!(panel.prev_user_turn());
+        if draw {
+            render(&mut panel, 80, 5);
+        }
+        assert_eq!(panel.scroll, *target);
+        assert!(!panel.auto_scroll);
+    }
+    assert!(!panel.prev_user_turn());
+    assert_eq!(panel.scroll, turns[0]);
+    assert!(panel.next_user_turn());
+    if draw {
+        render(&mut panel, 80, 5);
+    }
+    assert_eq!(panel.scroll, turns[1]);
+    assert!(!panel.next_user_turn());
+    assert_eq!(panel.scroll, turns[1]);
+}
+
+#[test_case(false ; "previous_inside_user")]
+#[test_case(true ; "next_inside_user")]
+fn user_turn_navigation_inside_a_message(next: bool) {
+    let mut panel = user_turn_panel();
+    let turns = user_turn_positions(&panel);
+    panel.restore_scroll(ScrollPos { row: 2, ..turns[0] }, false);
+    let moved = if next {
+        panel.next_user_turn()
+    } else {
+        panel.prev_user_turn()
+    };
+    assert!(moved);
+    assert_eq!(panel.scroll, turns[usize::from(next)]);
+}
+
+#[test]
+fn user_turn_navigation_clamps_without_repeating_the_last_target() {
+    let mut panel = user_turn_panel();
+    panel.push(DisplayMessage::new(DisplayRole::User, "last".into()));
+    render(&mut panel, 80, 10);
+    panel.scroll_to_top();
+    assert!(panel.next_user_turn());
+    assert!(panel.next_user_turn());
+    let bottom = panel.layout().bottom(panel.viewport_height);
+    assert_eq!(panel.scroll, bottom);
+    assert!(!panel.next_user_turn());
+    render(&mut panel, 80, 10);
+    assert!(panel.auto_scroll);
+    assert!(!panel.next_user_turn());
+    assert!(panel.prev_user_turn());
+    assert_eq!(panel.scroll, user_turn_positions(&panel)[1]);
+}
+
+#[test]
+fn user_turn_navigation_short_and_unrendered_transcripts_do_not_move() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    assert!(!panel.prev_user_turn());
+    assert!(!panel.next_user_turn());
+    panel.push(DisplayMessage::new(DisplayRole::User, "short".into()));
+    assert!(!panel.prev_user_turn());
+    assert!(!panel.next_user_turn());
+    render(&mut panel, 80, 24);
+    assert!(!panel.prev_user_turn());
+    assert!(!panel.next_user_turn());
+    assert!(panel.auto_scroll);
+}
+
+#[test]
+fn user_turn_navigation_preserves_streaming_and_flush_cache_order() {
+    let mut panel = user_turn_panel();
+    panel.streaming_thinking.set_buffer("live thinking");
+    panel.streaming_text.set_buffer("live text");
+    panel.enable_auto_scroll();
+    render(&mut panel, 80, 5);
+    let count = panel.messages.len();
+    let segments = panel.cache.len();
+    assert!(panel.prev_user_turn());
+    assert_eq!(panel.messages.len(), count);
+    assert!(!panel.streaming_text.is_empty());
+    assert!(!panel.streaming_thinking.is_empty());
+    assert_eq!(panel.cache.len(), segments);
+    let pinned = panel.scroll;
+    panel.text_delta(" more");
+    render(&mut panel, 80, 5);
+    assert_eq!(panel.scroll, pinned);
+    panel.flush();
+    panel.push(DisplayMessage::new(DisplayRole::User, "unrendered".into()));
+    let segments = panel.cache.len();
+    assert!(panel.prev_user_turn());
+    assert!(panel.next_user_turn());
+    assert!(!panel.next_user_turn());
+    assert_eq!(panel.cache.len(), segments);
+    render(&mut panel, 80, 5);
+    let text = buffer_text(&render(&mut panel, 80, 40));
+    assert_eq!(text.matches("live text more").count(), 1);
+    assert_eq!(text.matches("live thinking").count(), 1);
+    assert!(
+        panel
+            .cache
+            .segments()
+            .iter()
+            .all(|seg| seg.msg_index.is_some()
+                || seg.tool_id.is_some()
+                || seg.lines().iter().all(|line| line.width() == 0))
+    );
+}
+
+#[test]
+fn user_turn_navigation_survives_resize() {
+    let mut panel = user_turn_panel();
+    assert!(panel.prev_user_turn());
+    let target = panel.scroll;
+    render(&mut panel, 20, 5);
+    assert_eq!(panel.scroll, target);
+    assert!(panel.prev_user_turn());
+    assert!(panel.next_user_turn());
+    assert_eq!(panel.scroll, target);
+    render(&mut panel, 100, 5);
+    assert_eq!(panel.scroll, target);
+}
+
 fn render_sel(
     panel: &mut MessagesPanel,
     width: u16,

@@ -1914,6 +1914,32 @@ fn tab_in_palette_completes_command() {
 }
 
 #[test]
+fn user_turn_actions_leave_the_draft_unchanged() {
+    let mut app = test_app();
+    for ch in "unfinished draft".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(ch))));
+    }
+    for _ in 0..3 {
+        app.chats[0].push_user_message("user\n".repeat(12));
+        app.chats[0].push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            "answer\n".repeat(12),
+        ));
+    }
+    draw_sized(&mut app, 80, 12);
+    let before = app.input_snapshot();
+    for action in [
+        BuiltinAction::PrevUserTurn,
+        BuiltinAction::PrevUserTurn,
+        BuiltinAction::NextUserTurn,
+    ] {
+        assert!(app.run_builtin(action).is_empty());
+        assert_eq!(app.input_snapshot(), before);
+        assert_eq!(app.active_chat, 0);
+    }
+}
+
+#[test]
 fn chat_navigation_actions() {
     let mut app = test_app();
     app.status = Status::Streaming;

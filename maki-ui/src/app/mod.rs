@@ -1238,6 +1238,12 @@ impl App {
             BuiltinAction::NextChat => {
                 self.set_active_chat((self.active_chat + 1).min(self.chats.len() - 1));
             }
+            BuiltinAction::PrevUserTurn => {
+                self.chats[self.active_chat].prev_user_turn();
+            }
+            BuiltinAction::NextUserTurn => {
+                self.chats[self.active_chat].next_user_turn();
+            }
             BuiltinAction::ModelPicker => {
                 self.model_picker.open(&self.state.model.spec());
                 return vec![Action::RefreshModels];
