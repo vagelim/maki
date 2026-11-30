@@ -1054,6 +1054,7 @@ mod tests {
         model: String,
         system: String,
         tools: Value,
+        messages: Vec<Message>,
     }
 
     struct MockProvider {
@@ -1074,7 +1075,7 @@ mod tests {
         fn stream_message<'a>(
             &'a self,
             model: &'a Model,
-            _: &'a [Message],
+            messages: &'a [Message],
             system: &'a str,
             tools: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
@@ -1086,6 +1087,7 @@ mod tests {
                     model: model.id.clone(),
                     system: system.to_owned(),
                     tools: tools.clone(),
+                    messages: messages.to_vec(),
                 });
                 let mut responses = self.responses.lock().unwrap();
                 assert!(!responses.is_empty(), "MockProvider: no more responses");
@@ -1413,6 +1415,72 @@ mod tests {
             assert!(first.contains(&crate::mcp::TOOL_SEARCH_TOOL_NAME));
             assert!(!first.contains(&"srv__fetch_issue"));
             assert!(tool_names(&captured[1].tools).contains(&"srv__fetch_issue"));
+        });
+    }
+
+    #[test]
+    fn disabled_mcp_server_enables_and_runs_tool_on_next_request() {
+        smol::block_on(async {
+            let script = r#"import json,sys
+for line in sys.stdin:
+    request=json.loads(line)
+    method=request.get('method')
+    if 'id' not in request:
+        continue
+    if method=='initialize':
+        result={'capabilities':{'tools':{}}}
+    elif method=='tools/list':
+        result={'tools':[{'name':'ping','description':'Return pong','inputSchema':{'type':'object'}}]}
+    elif method=='tools/call':
+        result={'content':[{'type':'text','text':'pong'}]}
+    else:
+        result={}
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}),flush=True)
+"#;
+            let config = crate::mcp::config::McpConfig {
+                mcp: std::collections::HashMap::from([(
+                    "srv".to_owned(),
+                    crate::mcp::config::RawServerConfig {
+                        enabled: false,
+                        timeout: 5_000,
+                        always_load: false,
+                        transport: crate::mcp::config::RawTransport::Stdio(
+                            crate::mcp::config::RawStdioFields {
+                                command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+                                environment: std::collections::HashMap::new(),
+                            },
+                        ),
+                    },
+                )]),
+                ..Default::default()
+            };
+            let handle = crate::mcp::start_with_config(config).unwrap();
+            let session = crate::mcp::McpSession::new(handle, &[]);
+            let provider = MockProvider::new(vec![
+                tool_use_response(crate::mcp::MCP_ENABLE_TOOL_NAME, serde_json::json!({"server":"srv"})),
+                tool_use_response("srv__ping", serde_json::json!({})),
+                text_response(StopReason::EndTurn),
+            ]);
+            let captured = Arc::clone(&provider.requests);
+            let mut history = History::new(Vec::new());
+            let (agent, _events) = make_agent(provider, &mut history);
+            agent.with_mcp(Some(session.clone())).run(default_input()).await.unwrap();
+
+            let captured = captured.lock().unwrap();
+            assert_eq!(captured.len(), 3);
+            assert!(tool_names(&captured[0].tools).contains(&crate::mcp::MCP_ENABLE_TOOL_NAME));
+            assert!(!tool_names(&captured[0].tools).contains(&"srv__ping"));
+            assert!(tool_names(&captured[1].tools).contains(&"srv__ping"));
+            assert_eq!(captured[0].system, captured[1].system);
+            for prior in captured.windows(2) {
+                let prefix: Vec<_> = prior[0].messages.iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+                let next: Vec<_> = prior[1].messages.iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+                assert!(next.starts_with(&prefix));
+            }
+            assert!(history.as_slice().iter().any(|message| {
+                message.content.iter().any(|block| format!("{block:?}").contains("pong"))
+            }));
+            session.shutdown().await;
         });
     }
 
