@@ -1473,7 +1473,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::future::pending;
     use std::iter;
     use std::path::Path;
@@ -1503,8 +1503,9 @@ mod tests {
     use crate::agent::frame::RunContext;
     use crate::agent::history::USER_CANCEL_MARKER;
     use crate::agent::hook::testing::{Seen, script};
+    use crate::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
     use crate::mcp::test_support::stub_session;
-    use crate::mcp::tool_names;
+    use crate::mcp::{MCP_ENABLE_TOOL_NAME, start_with_config, tool_names};
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
     use crate::template::Vars;
@@ -2579,6 +2580,115 @@ mod tests {
             Some(served)
         );
         assert_eq!(slot.unwrap().load().model.context_window, served);
+    }
+
+    #[test_case(default_model, false ; "client_deferral")]
+    #[test_case(tool_search_model, true ; "native_deferral")]
+    #[tokio::test]
+    async fn disabled_mcp_server_enables_and_runs_tool_on_next_request(
+        model: fn() -> Model,
+        deferred: bool,
+    ) {
+        const PING_TOOL: &str = "srv__ping";
+        const PING_REPLY: &str = "pong";
+        const MCP_SERVER: &str = "srv";
+        const MCP_TIMEOUT_MS: u64 = 5_000;
+
+        let _home = isolated_home();
+        let script = r#"import json,sys
+for line in sys.stdin:
+    request=json.loads(line)
+    method=request.get('method')
+    if 'id' not in request:
+        continue
+    if method=='initialize':
+        result={
+            'protocolVersion':request['params']['protocolVersion'],
+            'capabilities':{'tools':{}},
+            'serverInfo':{'name':'test-server','version':'1'},
+        }
+    elif method=='tools/list':
+        result={'tools':[{'name':'ping','description':'Return pong','inputSchema':{'type':'object'}}]}
+    elif method=='tools/call':
+        result={'content':[{'type':'text','text':'pong'}]}
+    else:
+        result={}
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}),flush=True)
+"#;
+        let config = McpConfig {
+            mcp: HashMap::from([(
+                MCP_SERVER.to_owned(),
+                RawServerConfig {
+                    enabled: false,
+                    timeout: MCP_TIMEOUT_MS,
+                    startup_timeout: None,
+                    always_load: false,
+                    transport: RawTransport::Stdio(RawStdioFields {
+                        command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+                        environment: HashMap::new(),
+                    }),
+                },
+            )]),
+            ..Default::default()
+        };
+        let handle = start_with_config(config).unwrap();
+        let session = McpSession::new(handle, &[]);
+        let provider = MockProvider::new(vec![
+            tool_use_response(
+                MCP_ENABLE_TOOL_NAME,
+                serde_json::json!({"server": MCP_SERVER}),
+            ),
+            tool_use_response(PING_TOOL, serde_json::json!({})),
+            text_response(StopReason::EndTurn),
+        ]);
+        let captured = Arc::clone(&provider.requests);
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent_with(Arc::new(provider), model(), &mut history);
+        agent
+            .with_mcp(Some(session.clone()))
+            .run(default_input())
+            .await
+            .unwrap();
+
+        let results: Vec<_> = history
+            .as_slice()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content,
+                    is_error,
+                    loaded_tools,
+                    ..
+                } => {
+                    assert!(!is_error, "MCP tool failed: {content}");
+                    Some((content.as_str(), loaded_tools.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].1, [PING_TOOL]);
+        assert_eq!(results[1].0, PING_REPLY);
+
+        {
+            let captured = captured.lock().unwrap();
+            assert_eq!(captured.len(), 3);
+            assert!(tool_names(&captured[0].tools).contains(&MCP_ENABLE_TOOL_NAME));
+            assert!(!tool_names(&captured[0].tools).contains(&PING_TOOL));
+            let enabled = captured[1]
+                .tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == PING_TOOL)
+                .expect("enabled MCP tool must join the next request");
+            assert_eq!(maki_providers::is_deferred_tool(enabled), deferred);
+            for pair in captured.windows(2) {
+                assert_append_only(&pair[0], &pair[1]);
+            }
+        }
+        session.shutdown().await;
     }
 
     fn small_context_model(context_window: u32, max_output_tokens: u32) -> Model {

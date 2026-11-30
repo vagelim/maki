@@ -46,6 +46,7 @@ use self::config::{
 use self::error::McpError;
 use self::transport::{McpTransport, PromptMessage, PromptRole};
 use crate::McpPromptRef;
+use crate::cancel::CancelToken;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
 use crate::types::TextOutput;
@@ -72,6 +73,9 @@ const SEARCH_OVERFLOW_PREFIX: &str = "Also matched but not loaded: ";
 const SEARCH_HEADER_MODEL: (&str, &str) = ("Loaded", ", callable from your next message:");
 const SEARCH_HEADER_NESTED: (&str, &str) = ("Matched", ", callable here by name:");
 pub(crate) const SEARCH_EMPTY_QUERY: &str = "query must not be empty";
+pub const MCP_ENABLE_TOOL_NAME: &str = "mcp_enable";
+pub(crate) const ENABLE_EMPTY_SERVER: &str = "server must not be empty";
+const ENABLE_LOOP_GONE: &str = "MCP command loop is gone";
 pub const USAGE_PREFIX: &str = "Usage:";
 const PROMPT_ERROR_TOOL: &str = "mcp_prompt";
 const MCP_UNAVAILABLE: &str = "MCP not available";
@@ -364,11 +368,24 @@ pub enum McpCommand {
     Reconnect {
         server: String,
     },
+    /// Start a disabled or failed server for this process only, leaving
+    /// mcp.toml untouched. `ack` carries the published operation snapshot;
+    /// cancellation or a dropped receiver withdraws a queued or pending start.
+    Enable {
+        server: String,
+        cancel: CancelToken,
+        ack: oneshot::Sender<McpEnableResult>,
+    },
     /// Drain every running transport and stop the loop. The loop sends `()` on `ack` once
     /// every shutdown has finished, so callers can wait with a timeout.
     Shutdown {
         ack: oneshot::Sender<()>,
     },
+}
+
+pub struct McpEnableResult {
+    status: Option<McpServerStatus>,
+    index: Arc<ToolIndex>,
 }
 
 #[derive(Clone)]
@@ -529,6 +546,120 @@ impl McpSession {
                 "a tool named {TOOL_SEARCH_TOOL_NAME} already exists; deferred MCP tools stay hidden"
             ),
             _ => {}
+        }
+        let disabled = self.disabled_servers();
+        if !disabled.is_empty() && !existing.contains(MCP_ENABLE_TOOL_NAME) {
+            arr.push(mcp_enable_definition(&disabled));
+        }
+    }
+
+    pub fn disabled_servers(&self) -> Vec<String> {
+        self.handle
+            .snapshot
+            .load()
+            .infos
+            .iter()
+            .filter(|i| i.status == McpServerStatus::Disabled)
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    /// Starts `server` for this process without persisting, then reports its
+    /// tools. Client deferral loads a small enabled server into the next
+    /// request; native deferral leaves tools deferred until `tool_search`.
+    pub async fn enable_server(
+        &self,
+        server: &str,
+        origin: CallOrigin,
+        cancel: &CancelToken,
+    ) -> Result<TextOutput, String> {
+        cancel
+            .race(self.enable_server_inner(server, origin, cancel))
+            .await?
+    }
+
+    async fn enable_server_inner(
+        &self,
+        server: &str,
+        origin: CallOrigin,
+        cancel: &CancelToken,
+    ) -> Result<TextOutput, String> {
+        let server = server.trim();
+        if server.is_empty() {
+            return Err(ENABLE_EMPTY_SERVER.into());
+        }
+        self.handle.ready().await;
+        let known = self
+            .handle
+            .snapshot
+            .load()
+            .infos
+            .iter()
+            .any(|i| i.name == server);
+        if !known {
+            let disabled = self.disabled_servers().join(", ");
+            return Err(format!(
+                "unknown MCP server '{server}'. Disabled servers: {disabled}"
+            ));
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.handle
+            .cmd_tx
+            .send(McpCommand::Enable {
+                server: server.to_owned(),
+                cancel: cancel.clone(),
+                ack: ack_tx,
+            })
+            .map_err(|_| ENABLE_LOOP_GONE.to_owned())?;
+        let result = ack_rx.await.map_err(|_| ENABLE_LOOP_GONE.to_owned())?;
+        match result.status {
+            Some(McpServerStatus::Running) => {
+                Ok(self.report_enabled(server, origin, &result.index))
+            }
+            Some(McpServerStatus::Failed(e)) => {
+                Err(format!("MCP server '{server}' failed to start: {e}"))
+            }
+            Some(McpServerStatus::NeedsAuth { .. }) => Err(format!(
+                "MCP server '{server}' needs authentication; ask the user to log in via /mcp"
+            )),
+            _ => Err(format!("MCP server '{server}' did not start")),
+        }
+    }
+
+    fn report_enabled(&self, server: &str, origin: CallOrigin, idx: &ToolIndex) -> TextOutput {
+        let prefix = format!("{server}{SEPARATOR}");
+        let tools: Vec<&ToolDescriptor> = idx
+            .descriptors
+            .iter()
+            .filter(|d| d.qualified_name.starts_with(&prefix))
+            .collect();
+        let names: Vec<String> = tools
+            .iter()
+            .map(|d| format!("`{}`", d.wire_name()))
+            .collect();
+        let names = names.join(", ");
+        let head = format!(
+            "Enabled MCP server '{server}' for this session ({} tools)",
+            tools.len()
+        );
+        if !origin.is_model() {
+            return format!("{head}, callable here by name: {names}").into();
+        }
+        let deferred =
+            self.deferring(idx, ToolDeferral::Client) && tools.iter().any(|d| !d.always_load);
+        if deferred && tools.len() > MAX_SEARCH_LOADS {
+            return format!(
+                "{head}. They are deferred; load what you need with {TOOL_SEARCH_TOOL_NAME}: {names}"
+            )
+            .into();
+        }
+        let loaded_tools = self.load(tools.iter().copied(), origin);
+        TextOutput {
+            loaded_tools,
+            ..format!(
+                "{head}. Tools: {names}. If a tool is deferred, use {TOOL_SEARCH_TOOL_NAME} to load it before calling it."
+            )
+            .into()
         }
     }
 
@@ -916,6 +1047,7 @@ async fn run(
     let mut ack: Option<oneshot::Sender<()>> = None;
     loop {
         release_ready(&inner, &mut ready);
+        let mut enable_ack = None;
         // A connect result that lands as the last command handle goes must
         // still be recorded, so the transport it carries is not dropped.
         let step = tokio::select! {
@@ -945,6 +1077,19 @@ async fn run(
             Step::Command(McpCommand::Reconnect { server }) => {
                 handle_reconnect(&mut inner, &server).await;
             }
+            Step::Command(McpCommand::Enable {
+                server,
+                cancel,
+                mut ack,
+            }) => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => continue,
+                    () = ack.closed() => continue,
+                    () = handle_enable(&mut inner, &server) => {},
+                }
+                enable_ack = Some((server, ack));
+            }
             Step::Command(McpCommand::Shutdown { ack: tx }) => {
                 ack = Some(tx);
                 break;
@@ -953,6 +1098,17 @@ async fn run(
         }
         inner.generation += 1;
         publish(&inner, &index, &snapshot);
+        if let Some((server, tx)) = enable_ack {
+            let status = inner
+                .entries
+                .iter()
+                .find(|e| e.name == server)
+                .map(|e| e.status.clone());
+            let _ = tx.send(McpEnableResult {
+                status,
+                index: index.load_full(),
+            });
+        }
     }
     drop(connects);
     shutdown_all(&mut inner).await;
@@ -1012,6 +1168,27 @@ async fn handle_toggle(inner: &mut McpManagerInner, server_name: &str, enabled: 
     }
 
     info!(server = server_name, enabled, "MCP toggle complete");
+}
+
+async fn handle_enable(inner: &mut McpManagerInner, server_name: &str) {
+    let Some(entry) = inner.entries.iter_mut().find(|e| e.name == server_name) else {
+        warn!(server = server_name, "enable for unknown server");
+        return;
+    };
+    if entry.status.is_active() {
+        return;
+    }
+    let Some(config) = &entry.config else {
+        return;
+    };
+    // Keep the old status until initialize finishes, so withdrawing a pending
+    // enable leaves the server retryable rather than stuck in Connecting.
+    let result = start_server(config).await;
+    entry.clear_connection().await;
+    if let Err(e) = apply_start_result(entry, result, "enable") {
+        warn!(server = %server_name, error = %e, "MCP session enable failed");
+    }
+    info!(server = server_name, "MCP session enable complete");
 }
 
 /// Restart the server with its stored config. Fresh OAuth tokens are picked up
@@ -1463,6 +1640,29 @@ fn tool_search_definition(deferred: &[&ToolDescriptor]) -> Value {
     })
 }
 
+fn mcp_enable_definition(disabled: &[String]) -> Value {
+    json!({
+        "name": MCP_ENABLE_TOOL_NAME,
+        "description": format!(
+            "Start a disabled MCP server for this session when its tools are \
+             needed for the task (mcp.toml is not changed). Requires user \
+             approval. Returns the tools it provides.\n\
+             Disabled servers: {}",
+            disabled.join(", ")
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "server": {
+                    "type": "string",
+                    "description": "Server name from the disabled list"
+                }
+            },
+            "required": ["server"]
+        }
+    })
+}
+
 #[cfg(unix)]
 pub fn kill_process_groups(pids: &[u32]) {
     use crate::child_guard::sigkill_process_group;
@@ -1476,9 +1676,13 @@ pub fn kill_process_groups(_pids: &[u32]) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AgentMode;
+    use crate::agent::tool_dispatch;
+    use crate::tools::test_support::stub_ctx;
     use config::{
         DEFAULT_TIMEOUT_MS, RawHttpFields, RawServerConfig, RawStdioFields, RawTransport,
     };
+    use futures::FutureExt;
     use maki_providers::Role;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1492,6 +1696,9 @@ mod tests {
     const MISSING_CA_FILE: &str = "/nonexistent/ca.pem";
     const MCP_TOML: &str = "mcp.toml";
     const SERVER: &str = "srv";
+    const ENABLE_CANCELLED: &str = "cancelled";
+    const ENABLE_CALL_ID: &str = "enable-test";
+    const LOOPBACK_BIND: &str = "127.0.0.1:0";
     const CHALLENGE: &str = r#"Bearer resource_metadata="https://srv.example/.well-known""#;
 
     fn stdio_raw(cmd: &[&str]) -> RawServerConfig {
@@ -2291,6 +2498,292 @@ mod tests {
         assert!(matches!(entry.status, McpServerStatus::Failed(_)));
     }
 
+    #[test]
+    fn extend_tools_offers_enable_for_disabled_servers() {
+        let mut off = fake_entry("off-srv", FakeTransport::new());
+        off.status = McpServerStatus::Disabled;
+        let (_inner, handle) =
+            setup_with_defer(vec![fake_entry("srv", FakeTransport::new()), off], 1);
+        let mut tools = json!([]);
+        handle.extend_tools(&mut tools, ToolDeferral::Client);
+        assert_eq!(
+            tool_names(&tools),
+            vec![WIRE_TOOL_NAME, MCP_ENABLE_TOOL_NAME]
+        );
+        let description = tools[1]["description"].as_str().unwrap();
+        assert!(
+            description.ends_with("Disabled servers: off-srv"),
+            "got: {description}"
+        );
+    }
+
+    #[test_case(ToolDeferral::Client, false ; "client_loaded")]
+    #[test_case(ToolDeferral::Native, true ; "native_stays_deferred")]
+    fn enabled_tools_respect_deferral(deferral: ToolDeferral, deferred: bool) {
+        let (_inner, handle) = setup_with_defer(vec![fake_entry("srv", FakeTransport::new())], 0);
+        handle.report_enabled("srv", CallOrigin::Model, &handle.index.load());
+        let mut tools = json!([]);
+        handle.extend_tools(&mut tools, deferral);
+        let expected = if deferred {
+            vec![WIRE_TOOL_NAME, TOOL_SEARCH_TOOL_NAME]
+        } else {
+            vec![WIRE_TOOL_NAME]
+        };
+        assert_eq!(tool_names(&tools), expected);
+        assert_eq!(maki_providers::is_deferred_tool(&tools[0]), deferred);
+    }
+
+    /// Runs through the real command loop, so the ack only fires once the
+    /// failed start is published and the reported status is the final one.
+    #[test_case("off-srv", "failed to start" ; "spawn_failure_is_reported")]
+    #[test_case("nope", "unknown MCP server 'nope'" ; "unknown_server")]
+    #[test_case(" ", ENABLE_EMPTY_SERVER ; "blank_server")]
+    #[tokio::test]
+    async fn enable_server_reports_errors(server: &str, expected: &str) {
+        let mut off = stdio_raw(&[MISSING_PROGRAM]);
+        off.enabled = false;
+        let handle = start_with_config(make_config(vec![("off-srv", off)])).unwrap();
+        let session = McpSession::new(handle, &[]);
+        let err = session
+            .enable_server(server, CallOrigin::Model, &CancelToken::none())
+            .await
+            .unwrap_err();
+        assert!(err.contains(expected), "got: {err}");
+        session.shutdown().await;
+    }
+
+    #[test_case(false ; "startup_readiness")]
+    #[test_case(true ; "queued_ack")]
+    #[tokio::test]
+    async fn enable_waits_are_cancellable(ready: bool) {
+        let (_inner, mut session) = setup(vec![fake_entry(SERVER, FakeTransport::new())]);
+        let (cmd_tx, mut cmd_rx) = unbounded_channel();
+        session.handle.cmd_tx = cmd_tx;
+        let (ready_tx, ready_rx) = watch::channel(());
+        session.handle.ready_rx = ready_rx;
+        if ready {
+            drop(ready_tx);
+        }
+        let (trigger, cancel) = CancelToken::new();
+        let mut enable = Box::pin(session.enable_server(SERVER, CallOrigin::Model, &cancel));
+        assert!(enable.as_mut().now_or_never().is_none());
+        assert_eq!(cmd_rx.len(), usize::from(ready));
+        trigger.cancel();
+        assert_eq!(enable.await.unwrap_err(), ENABLE_CANCELLED);
+        if ready {
+            let McpCommand::Enable { ack, .. } = cmd_rx.try_recv().unwrap() else {
+                panic!("expected enable command");
+            };
+            assert!(ack.is_closed());
+        } else {
+            assert!(cmd_rx.is_empty());
+        }
+    }
+
+    #[test_case(false ; "token_cancelled")]
+    #[test_case(true ; "caller_withdrawn")]
+    #[tokio::test]
+    async fn withdrawn_queued_enable_does_not_start(withdraw: bool) {
+        let mut entry = fake_entry(SERVER, FakeTransport::new());
+        entry.clear_connection().await;
+        entry.status = McpServerStatus::Disabled;
+        entry.config = Some(bad_stdio_config(SERVER));
+        let (inner, session) = setup(vec![entry]);
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (trigger, cancel) = CancelToken::new();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        cmd_tx
+            .send(McpCommand::Enable {
+                server: SERVER.into(),
+                cancel,
+                ack: ack_tx,
+            })
+            .unwrap();
+        if withdraw {
+            drop(ack_rx);
+        } else {
+            trigger.cancel();
+        }
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        cmd_tx
+            .send(McpCommand::Enable {
+                server: String::new(),
+                cancel: CancelToken::none(),
+                ack: barrier_tx,
+            })
+            .unwrap();
+        let task = tokio::spawn(run(
+            inner,
+            Arc::clone(&session.index),
+            Arc::clone(&session.snapshot),
+            cmd_rx,
+            watch::channel(()).0,
+        ));
+        barrier_rx.await.unwrap();
+        assert_eq!(
+            session.reader().load().infos[0].status,
+            McpServerStatus::Disabled
+        );
+        drop(cmd_tx);
+        task.await.unwrap();
+    }
+
+    #[test_case(false ; "token_cancelled")]
+    #[test_case(true ; "caller_withdrawn")]
+    #[tokio::test]
+    async fn pending_enable_can_be_withdrawn(withdraw: bool) {
+        let listener = tokio::net::TcpListener::bind(LOOPBACK_BIND).await.unwrap();
+        let mut entry = fake_entry(SERVER, FakeTransport::new());
+        entry.clear_connection().await;
+        entry.status = McpServerStatus::Disabled;
+        entry.config = Some(ServerConfig {
+            name: SERVER.into(),
+            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
+            startup_timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
+            always_load: false,
+            transport: Transport::Http {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                headers: HashMap::new(),
+                oauth: None,
+                ca_file: None,
+            },
+        });
+        let (inner, session) = setup(vec![entry]);
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (trigger, cancel) = CancelToken::new();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        cmd_tx
+            .send(McpCommand::Enable {
+                server: SERVER.into(),
+                cancel,
+                ack: ack_tx,
+            })
+            .unwrap();
+        let task = tokio::spawn(run(
+            inner,
+            Arc::clone(&session.index),
+            Arc::clone(&session.snapshot),
+            cmd_rx,
+            watch::channel(()).0,
+        ));
+        let (_connection, _) = listener.accept().await.unwrap();
+        if withdraw {
+            drop(ack_rx);
+        } else {
+            trigger.cancel();
+        }
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        cmd_tx
+            .send(McpCommand::Enable {
+                server: String::new(),
+                cancel: CancelToken::none(),
+                ack: barrier_tx,
+            })
+            .unwrap();
+        barrier_rx.await.unwrap();
+        assert_eq!(
+            session.reader().load().infos[0].status,
+            McpServerStatus::Disabled
+        );
+        drop(cmd_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enable_ack_keeps_its_published_status_and_tools() {
+        let (inner, session) = setup(vec![fake_entry(SERVER, FakeTransport::new())]);
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        cmd_tx
+            .send(McpCommand::Enable {
+                server: SERVER.into(),
+                cancel: CancelToken::none(),
+                ack: ack_tx,
+            })
+            .unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        cmd_tx
+            .send(McpCommand::Shutdown { ack: shutdown_tx })
+            .unwrap();
+        run(
+            inner,
+            Arc::clone(&session.index),
+            Arc::clone(&session.snapshot),
+            cmd_rx,
+            watch::channel(()).0,
+        )
+        .await;
+        shutdown_rx.await.unwrap();
+        let result = ack_rx.await.unwrap();
+        assert_eq!(result.status, Some(McpServerStatus::Running));
+        assert!(result.index.tools.contains_key(TOOL_NAME));
+        assert!(session.index.load().tools.is_empty());
+        assert_ne!(
+            session.reader().load().infos[0].status,
+            McpServerStatus::Running
+        );
+    }
+
+    #[test_case(CallOrigin::Model ; "model_loads_survive_resume")]
+    #[test_case(CallOrigin::Nested ; "nested_does_not_load")]
+    #[tokio::test]
+    async fn enable_dispatch_preserves_operation_snapshot_and_loads(origin: CallOrigin) {
+        let (mut inner, mut session) = setup(vec![fake_entry(SERVER, FakeTransport::new())]);
+        let (cmd_tx, mut cmd_rx) = unbounded_channel();
+        session.handle.cmd_tx = cmd_tx;
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.mcp = Some(session.clone());
+        let input = json!({"server": SERVER});
+        let mut call = Box::pin(tool_dispatch::run(
+            ENABLE_CALL_ID.into(),
+            MCP_ENABLE_TOOL_NAME,
+            &input,
+            &ctx,
+            origin,
+        ));
+        assert!(call.as_mut().now_or_never().is_none());
+        let McpCommand::Enable { ack, .. } = cmd_rx.try_recv().unwrap() else {
+            panic!("expected enable command");
+        };
+        assert!(
+            ack.send(McpEnableResult {
+                status: Some(McpServerStatus::Running),
+                index: session.index.load_full(),
+            })
+            .is_ok()
+        );
+        inner.entries[0].clear_connection().await;
+        inner.entries[0].status = McpServerStatus::Disabled;
+        publish(&inner, &session.index, &session.snapshot);
+        let done = call.await;
+        assert!(!done.is_error, "{}", done.output.as_text());
+        assert!(done.output.as_text().contains(WIRE_TOOL_NAME));
+        let expected = if origin.is_model() {
+            vec![WIRE_TOOL_NAME]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(done.output.loaded_tools(), expected);
+
+        inner.entries[0] = fake_entry(SERVER, FakeTransport::new());
+        publish(&inner, &session.index, &session.snapshot);
+        let history = vec![Message {
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: ENABLE_CALL_ID.into(),
+                content: done.output.as_text(),
+                is_error: done.is_error,
+                loaded_tools: done.output.loaded_tools().to_vec(),
+            }],
+            ..Default::default()
+        }];
+        let resumed = McpSession::new(session.handle.clone(), &history);
+        let mut live_tools = json!([]);
+        let mut resumed_tools = json!([]);
+        session.extend_tools(&mut live_tools, ToolDeferral::Client);
+        resumed.extend_tools(&mut resumed_tools, ToolDeferral::Client);
+        assert_eq!(live_tools, resumed_tools);
+    }
+
     #[tokio::test]
     async fn disable_purges_entry_and_published_view() {
         let dir = tempfile::tempdir().unwrap();
@@ -2314,7 +2807,11 @@ mod tests {
         assert!(handle.resolve(TOOL_NAME).is_none());
         let mut tools = json!([]);
         handle.extend_tools(&mut tools, ToolDeferral::Client);
-        assert!(tools.as_array().unwrap().is_empty());
+        assert_eq!(
+            tool_names(&tools),
+            vec![MCP_ENABLE_TOOL_NAME],
+            "a disabled server's tools are gone, only the way back remains"
+        );
     }
 
     /// Regression: the lock-free refactor fixed a case where `call_tool` held the inner read
