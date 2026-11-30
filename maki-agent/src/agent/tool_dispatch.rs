@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use tracing::{debug, error, warn};
 
 use crate::agent::CallInstructions;
-use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, is_wire_name};
+use crate::mcp::{
+    ENABLE_EMPTY_SERVER, MCP_ENABLE_TOOL_NAME, McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral,
+    UNKNOWN_MCP, is_wire_name,
+};
 use crate::permissions::{LayerAnswer, PromptLayers};
 use crate::task_set::TaskSet;
 use crate::tools::hook::{Authority, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict};
@@ -383,6 +386,7 @@ enum Route<'a> {
     Local(&'a LocalTool),
     Native(RegisteredTool),
     ToolSearch(&'a McpSession),
+    McpEnable(&'a McpSession),
     Mcp(&'a McpSession, Arc<str>),
     Unknown,
 }
@@ -396,6 +400,7 @@ impl Route<'_> {
             Self::Local(_) => Cow::Borrowed(SOURCE_LOCAL),
             Self::Mcp(..) => Cow::Borrowed(SOURCE_MCP),
             Self::ToolSearch(_) => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
+            Self::McpEnable(_) => Cow::Borrowed(MCP_ENABLE_TOOL_NAME),
             Self::Unknown => Cow::Borrowed(SOURCE_UNKNOWN),
         }
     }
@@ -408,7 +413,9 @@ impl Route<'_> {
     fn authority(&self) -> Option<Authority> {
         match self {
             Self::Native(entry) => Some(Authority::from(entry.tool.reach())),
-            Self::ToolSearch(_) | Self::Local(_) | Self::Mcp(..) => Some(Authority::Unbounded),
+            Self::ToolSearch(_) | Self::McpEnable(_) | Self::Local(_) | Self::Mcp(..) => {
+                Some(Authority::Unbounded)
+            }
             // A rewrite cannot make the name exist, so firing here would hand
             // out a tool's authority without the tool.
             Self::Unknown => None,
@@ -446,6 +453,7 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
         match mcp.resolve(name) {
             Some(qualified) => Route::Mcp(mcp, qualified),
             None if name == TOOL_SEARCH_TOOL_NAME => Route::ToolSearch(mcp),
+            None if name == MCP_ENABLE_TOOL_NAME => Route::McpEnable(mcp),
             None => Route::Unknown,
         }
     } else {
@@ -523,6 +531,9 @@ pub fn callable(ctx: &ToolContext) -> Vec<Callable> {
     if let Some(mcp) = ctx.mcp.as_ref() {
         let mut names = mcp.wire_names();
         names.push(TOOL_SEARCH_TOOL_NAME.to_owned());
+        if !mcp.disabled_servers().is_empty() {
+            names.push(MCP_ENABLE_TOOL_NAME.to_owned());
+        }
         names.sort();
         for name in names {
             // MCP has no audience system: a server is reachable or it is not,
@@ -604,6 +615,7 @@ async fn run_inner(
             run_native_tool(entry, id, name, input, ctx, origin, ask, hook).await
         }
         Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx, origin),
+        Route::McpEnable(mcp) => run_mcp_enable(mcp, id, input, ctx, origin, ask, hook).await,
         Route::Mcp(mcp, qualified) => {
             execute_mcp_tool(ctx, mcp, &id, qualified, input, origin, ask, hook).await
         }
@@ -837,6 +849,52 @@ fn run_tool_search(
         id,
         tool: tool_id,
         output: Arc::new(ToolOutput::Markdown(output)),
+        is_error,
+        annotation: None,
+        written_path: None,
+    }
+}
+
+/// Always gated: enabling spawns the server's process. The server name is the
+/// scope, so a rule can allow one server without allowing them all.
+async fn run_mcp_enable(
+    mcp: &McpSession,
+    id: String,
+    input: &Value,
+    ctx: &ToolContext,
+    origin: CallOrigin,
+    ask: Option<&str>,
+    hook: Option<&Hook<'_>>,
+) -> ToolDoneEvent {
+    let tool_id: Arc<str> = Arc::from(MCP_ENABLE_TOOL_NAME);
+    let server = input["server"].as_str().unwrap_or_default().trim();
+    emit_raw_start(ctx, origin, &id, &tool_id, server.to_owned(), input);
+    let scopes = PermissionScopes::single(server.to_owned());
+    let result = if server.is_empty() {
+        Err(ENABLE_EMPTY_SERVER.to_owned())
+    } else {
+        match gate(
+            ctx,
+            &ToolKey::native(MCP_ENABLE_TOOL_NAME),
+            &scopes,
+            &id,
+            input,
+            ask,
+            hook,
+        )
+        .await
+        {
+            Ok(()) => mcp.enable_server(server, origin).await,
+            Err(e) => Err(e),
+        }
+    };
+    let is_error = result.is_err();
+    let output = result.unwrap_or_else(|e| e);
+    ToolDoneEvent {
+        call: None,
+        id,
+        tool: tool_id,
+        output: Arc::new(ToolOutput::Plain(output.into())),
         is_error,
         annotation: None,
         written_path: None,
@@ -2450,6 +2508,27 @@ mod tests {
                 tool_names(&tools),
                 vec![TOOL_SEARCH_TOOL_NAME],
                 "denied call must not load the definition"
+            );
+        });
+    }
+
+    #[test]
+    fn mcp_enable_is_permission_gated() {
+        smol::block_on(async {
+            let mcp = stub_mcp(&[PROBE_QUALIFIED]);
+            let ctx = with_mcp(denying_ctx(ToolKey::native(MCP_ENABLE_TOOL_NAME)), &mcp);
+            let done = dispatch(
+                &ctx,
+                MCP_ENABLE_TOOL_NAME,
+                &serde_json::json!({"server": "x"}),
+            )
+            .await;
+            assert!(done.is_error);
+            assert_eq!(done.tool.as_ref(), MCP_ENABLE_TOOL_NAME);
+            assert!(
+                done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX),
+                "got: {}",
+                done.output.as_text()
             );
         });
     }

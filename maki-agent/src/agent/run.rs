@@ -1895,6 +1895,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn disabled_mcp_server_enables_and_runs_tool_on_next_request() {
+        smol::block_on(async {
+            let script = r#"import json,sys
+for line in sys.stdin:
+    request=json.loads(line)
+    method=request.get('method')
+    if 'id' not in request:
+        continue
+    if method=='initialize':
+        result={'capabilities':{'tools':{}}}
+    elif method=='tools/list':
+        result={'tools':[{'name':'ping','description':'Return pong','inputSchema':{'type':'object'}}]}
+    elif method=='tools/call':
+        result={'content':[{'type':'text','text':'pong'}]}
+    else:
+        result={}
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}),flush=True)
+"#;
+            let config = crate::mcp::config::McpConfig {
+                mcp: std::collections::HashMap::from([(
+                    "srv".to_owned(),
+                    crate::mcp::config::RawServerConfig {
+                        enabled: false,
+                        timeout: 5_000,
+                        always_load: false,
+                        transport: crate::mcp::config::RawTransport::Stdio(
+                            crate::mcp::config::RawStdioFields {
+                                command: vec![
+                                    "python3".into(),
+                                    "-u".into(),
+                                    "-c".into(),
+                                    script.into(),
+                                ],
+                                environment: std::collections::HashMap::new(),
+                            },
+                        ),
+                    },
+                )]),
+                ..Default::default()
+            };
+            let handle = crate::mcp::start_with_config(config).unwrap();
+            let session = crate::mcp::McpSession::new(handle, &[]);
+            let provider = MockProvider::new(vec![
+                tool_use_response(
+                    crate::mcp::MCP_ENABLE_TOOL_NAME,
+                    serde_json::json!({"server": "srv"}),
+                ),
+                tool_use_response("srv__ping", serde_json::json!({})),
+                text_response(StopReason::EndTurn),
+            ]);
+            let captured = Arc::clone(&provider.requests);
+            let mut history = History::new(Vec::new());
+            let (agent, _events) = make_agent(provider, &mut history);
+            agent
+                .with_mcp(Some(session.clone()))
+                .run(default_input())
+                .await
+                .unwrap();
+
+            {
+                let captured = captured.lock().unwrap();
+                assert_eq!(captured.len(), 3);
+                assert!(tool_names(&captured[0].tools).contains(&crate::mcp::MCP_ENABLE_TOOL_NAME));
+                assert!(!tool_names(&captured[0].tools).contains(&"srv__ping"));
+                assert!(tool_names(&captured[1].tools).contains(&"srv__ping"));
+                for pair in captured.windows(2) {
+                    assert_append_only(&pair[0], &pair[1]);
+                }
+            }
+            assert!(history.as_slice().iter().any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| format!("{block:?}").contains("pong"))
+            }));
+            session.shutdown().await;
+        });
+    }
+
     fn small_context_model(context_window: u32, max_output_tokens: u32) -> Model {
         let mut model = default_model();
         model.context_window = context_window;

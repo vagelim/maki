@@ -435,7 +435,7 @@ mod tests {
         assert!(is_oauth_for(&dir, provider));
         assert!(!is_oauth_for(&dir, PROVIDER));
         assert_eq!(
-            resolve_for(&dir, provider).unwrap().access_token(),
+            resolve_for(&dir, provider).unwrap().0.access_token(),
             Some("alias-access")
         );
         assert!(!is_oauth_for(&dir, PROVIDER));
