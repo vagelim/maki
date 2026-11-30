@@ -380,6 +380,14 @@ impl Chat {
         self.messages_panel.scroll(delta);
     }
 
+    pub fn prev_user_turn(&mut self) -> bool {
+        self.messages_panel.prev_user_turn()
+    }
+
+    pub fn next_user_turn(&mut self) -> bool {
+        self.messages_panel.next_user_turn()
+    }
+
     pub fn scroll_to_row(&mut self, doc_row: u32) {
         self.messages_panel.scroll_to_row(doc_row);
     }

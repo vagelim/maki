@@ -789,6 +789,7 @@ fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> Lu
 /// | `"edit_input"` | Opens the chat input in your editor | |
 /// | `"pop_queue"` | Removes the first queued message | |
 /// | `"prev_chat"`, `"next_chat"` | Shows the previous or next chat, with its own draft | |
+/// | `"prev_user_turn"`, `"next_user_turn"` | Scrolls to the previous or next rendered user message without changing the input | no boundary can move the viewport |
 /// | `"input_raw"` | Switches the input between drawing what plugins conceal and showing the text under it, which is what gets sent | |
 /// | `"undo"`, `"redo"` | Undoes or redoes one input edit | nothing to undo or redo |
 /// | `"history_prev"`, `"history_next"` | Recalls the previous or next prompt | at either end of the history |

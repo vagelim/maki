@@ -831,6 +831,46 @@ impl MessagesPanel {
         self.auto_scroll = false;
     }
 
+    pub fn prev_user_turn(&mut self) -> bool {
+        self.scroll_user_turn(false)
+    }
+
+    pub fn next_user_turn(&mut self) -> bool {
+        self.scroll_user_turn(true)
+    }
+
+    fn scroll_user_turn(&mut self, next: bool) -> bool {
+        let layout = self.layout();
+        let bottom = layout.bottom(self.viewport_height);
+        let top = if self.auto_scroll {
+            bottom
+        } else {
+            layout.clamp(self.scroll.min(bottom))
+        };
+        let boundaries = self
+            .cache
+            .segments()
+            .iter()
+            .enumerate()
+            .filter_map(|(seg, item)| {
+                let msg = self.messages.get(item.msg_index?)?;
+                matches!(msg.role, DisplayRole::User).then_some(ScrollPos { seg, row: 0 })
+            });
+        let target = if next {
+            boundaries
+                .filter(|pos| *pos > top)
+                .map(|pos| pos.min(bottom))
+                .find(|pos| *pos > top)
+        } else {
+            boundaries.filter(|pos| *pos < top).next_back()
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        self.scroll_to(target);
+        true
+    }
+
     pub fn auto_scroll(&self) -> bool {
         self.auto_scroll
     }
