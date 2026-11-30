@@ -716,7 +716,8 @@ impl Provider for OpenAi {
                 return Ok(());
             };
             let slug = Arc::clone(&self.slug);
-            let (resolved, tokens) = smol::unblock(move || auth::resolve_for(&storage, &slug)).await?;
+            let (resolved, tokens) =
+                smol::unblock(move || auth::resolve_for(&storage, &slug)).await?;
             *self.auth.lock().unwrap() = resolved;
             *self.tokens.lock().unwrap() = tokens;
             debug!("reloaded OpenAI auth from storage");

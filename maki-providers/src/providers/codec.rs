@@ -121,11 +121,11 @@ pub struct EffortField(Box<[String]>);
 #[serde(default, deny_unknown_fields)]
 pub struct SessionCarrier {
     #[serde(
-        skip_serializing_if = "Option::is_none",
+        skip_serializing_if = "Vec::is_empty",
         serialize_with = "serialize_session_header",
         deserialize_with = "deserialize_session_header"
     )]
-    pub header: Option<HeaderName>,
+    pub header: Vec<HeaderName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_field: Option<String>,
 }
@@ -153,7 +153,7 @@ impl OpenAiWire {
             thinking,
             headers: _,
             extra_body,
-            session_id,
+            session_id: _,
             thinking_overrides: _,
         } = self;
         if let (Some(extra), Some(object)) = (extra_body, body.as_object_mut()) {
@@ -169,9 +169,13 @@ impl OpenAiWire {
                 .thinking
                 .apply_thinking(body, ctx.model, ThinkingFallback::None),
         }
-        if let Some(carrier) = session_id
+        self.apply_session(body, ctx.session);
+    }
+
+    fn apply_session(&self, body: &mut Value, session: Option<&SessionRef>) {
+        if let Some(carrier) = &self.session_id
             && let Some(field) = &carrier.body_field
-            && let Some(session) = ctx.session
+            && let Some(session) = session
             && let Some(object) = body.as_object_mut()
         {
             object.insert(field.clone(), json!(session.as_str()));
@@ -194,16 +198,18 @@ impl OpenAiWire {
             thinking_overrides: _,
         } = self;
         let session = match (session_id, session) {
-            (Some(carrier), Some(session)) => carrier
-                .header
-                .as_ref()
-                .map(|name| (name.as_str(), session.as_str())),
+            (Some(carrier), Some(session)) => Some((carrier, session)),
             _ => None,
         };
         headers
             .iter()
             .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
-            .chain(session)
+            .chain(session.into_iter().flat_map(|(carrier, session)| {
+                carrier
+                    .header
+                    .iter()
+                    .map(move |name| (name.as_str(), session.as_str()))
+            }))
             .collect()
     }
 
@@ -356,21 +362,38 @@ fn deserialize_headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hea
 }
 
 fn serialize_session_header<S: Serializer>(
-    name: &Option<HeaderName>,
+    names: &[HeaderName],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    match name {
-        Some(name) => serializer.serialize_str(name.as_str()),
-        None => serializer.serialize_none(),
+    match names {
+        [name] => serializer.serialize_str(name.as_str()),
+        names => serializer.collect_seq(names.iter().map(HeaderName::as_str)),
     }
 }
 
 fn deserialize_session_header<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<HeaderName>, D::Error> {
-    Option::<String>::deserialize(deserializer)?
-        .map(|name| declared_header_name(&name).map_err(D::Error::custom))
-        .transpose()
+) -> Result<Vec<HeaderName>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Headers {
+        One(String),
+        Many(Vec<String>),
+    }
+    let names = match Option::<Headers>::deserialize(deserializer)? {
+        Some(Headers::One(name)) => vec![name],
+        Some(Headers::Many(names)) => names,
+        None => Vec::new(),
+    };
+    let mut headers = Vec::with_capacity(names.len());
+    for name in names {
+        let parsed = declared_header_name(&name).map_err(D::Error::custom)?;
+        if headers.contains(&parsed) {
+            return Err(D::Error::custom(WireError::DuplicateHeader(name)));
+        }
+        headers.push(parsed);
+    }
+    Ok(headers)
 }
 
 /// Everything a provider declaration tells the codec about its wire: what an
@@ -595,7 +618,17 @@ impl Provider for CompatProvider {
                 if !resolved.is_empty() {
                     auth.base_url = Some(resolved);
                 }
+                for (name, value) in self.openai.request_headers(session_id) {
+                    if !auth
+                        .headers
+                        .iter()
+                        .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+                    {
+                        auth.headers.push((name.to_owned(), value.to_owned()));
+                    }
+                }
                 let mut body = responses::build_body(model, messages, system, tools);
+                self.openai.apply_session(&mut body, session_id);
                 // TODO: wire thinking budget into responses API when llama.cpp supports it
                 if let Some(hook) = &self.build_body {
                     body = hook.call(body, &ctx).await?;
@@ -665,10 +698,13 @@ mod tests {
     use super::super::plugin::PluginAuth;
     use super::*;
     use crate::model::ModelEffort;
+    use crate::test_support::{Canned, serve};
     use crate::{Effort, ThinkingConfig};
 
     const TITLE_HEADER: &str = "X-Title";
     const AFFINITY_HEADER: &str = "x-affinity";
+    const SESSION_HEADER: &str = "session-id";
+    const CLIENT_REQUEST_HEADER: &str = "x-client-request-id";
     const SAFE_VALUE: &str = "maki";
     const SESSION_FIELD: &str = "session_id";
     const MODEL_SPEC: &str = "xai/grok-4.6";
@@ -739,6 +775,115 @@ mod tests {
 
     fn wire(authored: Value) -> Result<OpenAiWire, String> {
         serde_json::from_value(authored).map_err(|e| e.to_string())
+    }
+
+    #[test_case(json!("X-Affinity"), json!(AFFINITY_HEADER) ; "legacy_string")]
+    #[test_case(json!(["Session-Id", "X-Client-Request-Id"]), json!([SESSION_HEADER, CLIENT_REQUEST_HEADER]) ; "multiple")]
+    #[test_case(json!(["X-Affinity"]), json!(AFFINITY_HEADER) ; "singleton")]
+    #[test_case(json!([]), Value::Null ; "empty")]
+    #[test_case(Value::Null, Value::Null ; "null")]
+    fn session_headers_roundtrip(input: Value, expected: Value) {
+        let wire = wire(json!({"session_id": {"header": input}})).unwrap();
+        let serialized = serde_json::to_value(&wire).unwrap();
+        assert_eq!(serialized["session_id"]["header"], expected);
+        assert!(wire == serde_json::from_value(serialized).unwrap());
+    }
+
+    #[test_case(json!(["session-id", "Session-Id"]) ; "duplicate_case")]
+    #[test_case(json!(["session-id", "session-id"]) ; "duplicate")]
+    #[test_case(json!(["session-id", "bad header"]) ; "invalid_name")]
+    #[test_case(json!(["session-id", "Host"]) ; "host")]
+    #[test_case(json!(["session-id", "Content-Length"]) ; "content_length")]
+    #[test_case(json!(["session-id", "Transfer-Encoding"]) ; "transfer_encoding")]
+    #[test_case(json!(["session-id", "Connection"]) ; "connection")]
+    #[test_case(json!(["session-id", 1]) ; "non_string")]
+    fn invalid_session_headers_are_rejected(header: Value) {
+        assert!(wire(json!({"session_id": {"header": header}})).is_err());
+    }
+
+    #[test_case(true, false ; "body_only")]
+    #[test_case(false, true ; "header_only")]
+    #[test_case(true, true ; "body_and_header")]
+    fn responses_requests_carry_their_own_session(body: bool, header: bool) {
+        const COMPLETED: &str =
+            "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n";
+        const SCRIPT: &[Canned] = &[
+            Canned::sse(COMPLETED),
+            Canned::sse(COMPLETED),
+            Canned::sse(COMPLETED),
+            Canned::sse(COMPLETED),
+        ];
+        let (base_url, requests) = serve(SCRIPT);
+        const AUTH_HEADER: &str = "X-Auth";
+        const AUTH_VALUE: &str = "credentials";
+        let auth_headers = vec![(AUTH_HEADER.to_owned(), AUTH_VALUE.to_owned())];
+        let auth = Arc::new(Mutex::new(ResolvedAuth::for_test(
+            None,
+            auth_headers.clone(),
+        )));
+        let provider = build(
+            CodecOptions {
+                base_url: base_url.into(),
+                openai: wire(json!({
+                    "headers": { TITLE_HEADER: SAFE_VALUE, "x-auth": SAFE_VALUE },
+                    "session_id": {
+                        "body_field": body.then_some(SESSION_FIELD),
+                        "header": header.then_some([SESSION_HEADER, CLIENT_REQUEST_HEADER]),
+                    },
+                }))
+                .unwrap(),
+                ..CodecOptions::new(Protocol::OpenaiResponses, "codec-session-cache")
+            },
+            Arc::clone(&auth),
+            Timeouts::default(),
+        );
+        let first = SessionRef::generate();
+        let second = SessionRef::generate();
+        let sessions = [Some(&first), Some(&second), Some(&first), None];
+        let model = curated_model();
+        let (tx, _rx) = flume::unbounded();
+        for session in sessions {
+            smol::block_on(provider.stream_message(
+                &model,
+                &[],
+                "",
+                &json!([]),
+                &tx,
+                RequestOptions::default(),
+                session,
+            ))
+            .unwrap();
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), sessions.len());
+        for (request, session) in requests.iter().zip(sessions) {
+            assert_eq!(request.path, "/v1/responses");
+            assert_eq!(
+                request
+                    .headers
+                    .get(&TITLE_HEADER.to_ascii_lowercase())
+                    .map(String::as_str),
+                Some(SAFE_VALUE)
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get(&AUTH_HEADER.to_ascii_lowercase())
+                    .map(String::as_str),
+                Some(AUTH_VALUE)
+            );
+            for name in [SESSION_HEADER, CLIENT_REQUEST_HEADER] {
+                assert_eq!(
+                    request.headers.get(name).map(String::as_str),
+                    session.filter(|_| header).map(SessionRef::as_str)
+                );
+            }
+            assert_eq!(
+                request.json().get(SESSION_FIELD).and_then(Value::as_str),
+                session.filter(|_| body).map(SessionRef::as_str)
+            );
+        }
+        assert_eq!(auth.lock().unwrap().headers, auth_headers);
     }
 
     fn curated_model() -> Model {

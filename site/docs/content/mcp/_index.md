@@ -166,6 +166,15 @@ Permission rules for MCP tools use the same nested form under `[mcp.<server>]` i
 
 Open the MCP picker with `/mcp`. Turn servers on or off there; changes save back to your config (project or global, depending on which file defined the server).
 
+The model can also start a server you keep at `enabled = false`. While any server is disabled, it sees an `mcp_enable` tool that lists those servers by name. A call asks for your approval, then starts the server for the rest of this run. Your config file stays as it is, so the server is off again at the next start. When the server has few tools, they load into the next request. A server with more tools stays behind `tool_search`.
+
+The server name is the permission scope, so you can approve one server ahead of time:
+
+```toml
+[mcp_enable]
+allow = ["cdp"]
+```
+
 ## Status
 
 | Status | Meaning |
