@@ -190,6 +190,7 @@ pub struct ProviderDecl {
     /// so one rule refuses every option a different target would ignore.
     pub openai: Option<OpenAiWire>,
     /// Above the codec tables, because every codec but google carries it.
+    /// When present, replaces `openai.session_id` entirely, even when empty.
     pub session_id: Option<SessionCarrier>,
     /// This and the next three describe a model no row or listing covers.
     /// Each falls back to the native provider behind the codec or base. The
@@ -402,14 +403,18 @@ fn honours_build_body(target: Target) -> bool {
     }
 }
 
-/// The `openai` table is the chat codec's own vocabulary. The responses codec
-/// spells neither effort nor extra body the same way, so it is refused there
-/// rather than half honoured.
-fn honours_openai_wire(target: Target) -> bool {
+fn honours_openai_wire(target: Target, wire: &OpenAiWire) -> bool {
     match target {
         Target::Codec(Protocol::Openai) => true,
-        Target::Codec(Protocol::OpenaiResponses | Protocol::Anthropic | Protocol::Google)
-        | Target::Base(_) => false,
+        Target::Codec(Protocol::OpenaiResponses) => {
+            wire.max_tokens_field.is_none()
+                && wire.include_stream_usage.is_none()
+                && !wire.usage_cost
+                && wire.thinking.is_none()
+                && wire.extra_body.is_none()
+                && wire.thinking_overrides.is_empty()
+        }
+        Target::Codec(Protocol::Anthropic | Protocol::Google) | Target::Base(_) => false,
     }
 }
 
@@ -729,7 +734,9 @@ fn target_of(decl: &ProviderDecl, hooks: &ProviderHooks) -> Result<Target, Regis
     if decl.system_prefix.is_some() && !honours_system_prefix(target) {
         return Err(unsupported(SYSTEM_PREFIX_OPTION));
     }
-    if decl.openai.is_some() && !honours_openai_wire(target) {
+    if let Some(wire) = &decl.openai
+        && !honours_openai_wire(target, wire)
+    {
         return Err(unsupported(OPENAI_OPTION));
     }
     if decl.session_id.is_some() && !honours_session_id(target) {
@@ -1423,7 +1430,12 @@ fn codec_options(entry: &PluginEntry, protocol: Protocol) -> CodecOptions {
         provider_name: decl.display_name.clone().into(),
         system_prefix: decl.system_prefix.clone(),
         openai: decl.openai.clone().unwrap_or_default(),
-        session_id: decl.session_id.clone().unwrap_or_default(),
+        session_id: decl
+            .session_id
+            .as_ref()
+            .or_else(|| decl.openai.as_ref()?.session_id.as_ref())
+            .cloned()
+            .unwrap_or_default(),
         build_body: entry
             .hooks
             .build_body
@@ -1654,7 +1666,6 @@ pub async fn logout(slug: &str) -> Result<bool, AgentError> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
@@ -2525,13 +2536,30 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1, "{MISSED_ORIGIN}");
     }
 
-    /// One declaration spelling, the same id in every header and the body
-    /// field, whichever codec builds the request.
-    #[test_case(Protocol::Anthropic, "anthropic-session-plugin" ; "anthropic")]
-    #[test_case(Protocol::Openai, "openai-session-plugin" ; "openai")]
-    #[test_case(Protocol::OpenaiResponses, "responses-session-plugin" ; "openai_responses")]
+    const TOP_LEVEL_CARRIER: &str = r#"{"session_id":{"headers":["x-affinity","x-request-group"],"body_field":"prompt_cache_key"}}"#;
+    const NESTED_CARRIER: &str = r#"{"openai":{"session_id":{"header":["x-affinity","x-request-group"],"body_field":"prompt_cache_key"}}}"#;
+    const NESTED_STRING_CARRIER: &str =
+        r#"{"openai":{"session_id":{"header":"x-affinity","body_field":"prompt_cache_key"}}}"#;
+    const BOTH_CARRIERS: &str = r#"{"session_id":{"headers":["x-affinity","x-request-group"],"body_field":"prompt_cache_key"},"openai":{"session_id":{"header":"x-nested","body_field":"nested_cache_key"}}}"#;
+    const EMPTY_TOP_LEVEL_CARRIER: &str = r#"{"session_id":{},"openai":{"session_id":{"header":"x-nested","body_field":"nested_cache_key"}}}"#;
+
+    #[test_case(Protocol::Anthropic, "anthropic-session-plugin", TOP_LEVEL_CARRIER ; "anthropic")]
+    #[test_case(Protocol::Openai, "openai-session-plugin", TOP_LEVEL_CARRIER ; "openai")]
+    #[test_case(Protocol::OpenaiResponses, "responses-session-plugin", TOP_LEVEL_CARRIER ; "openai_responses")]
+    #[test_case(Protocol::Openai, "openai-nested-session-plugin", NESTED_CARRIER ; "openai_nested")]
+    #[test_case(Protocol::OpenaiResponses, "responses-nested-session-plugin", NESTED_CARRIER ; "responses_nested")]
+    #[test_case(Protocol::Openai, "openai-string-session-plugin", NESTED_STRING_CARRIER ; "openai_nested_string")]
+    #[test_case(Protocol::OpenaiResponses, "responses-string-session-plugin", NESTED_STRING_CARRIER ; "responses_nested_string")]
+    #[test_case(Protocol::Openai, "openai-both-session-plugin", BOTH_CARRIERS ; "openai_top_level_wins")]
+    #[test_case(Protocol::OpenaiResponses, "responses-both-session-plugin", BOTH_CARRIERS ; "responses_top_level_wins")]
+    #[test_case(Protocol::Openai, "openai-empty-session-plugin", EMPTY_TOP_LEVEL_CARRIER ; "openai_empty_top_level_wins")]
+    #[test_case(Protocol::OpenaiResponses, "responses-empty-session-plugin", EMPTY_TOP_LEVEL_CARRIER ; "responses_empty_top_level_wins")]
     #[tokio::test]
-    async fn every_session_codec_carries_the_declared_session_id(protocol: Protocol, slug: &str) {
+    async fn every_session_codec_carries_the_declared_session_id(
+        protocol: Protocol,
+        slug: &str,
+        carriers: &str,
+    ) {
         const ENV_VAR: &str = "MAKI_TEST_SESSION_CARRIER_KEY";
         const KEY: &str = "sk-session";
         const PROMPT: &str = "hi";
@@ -2539,6 +2567,8 @@ mod tests {
         const SESSION_HEADERS: [&str; 2] = ["x-affinity", "x-request-group"];
         const SESSION_FIELD: &str = "prompt_cache_key";
         const MISSING_SESSION: &str = "the session id did not reach the wire";
+        const NESTED_HEADER: &str = "x-nested";
+        const NESTED_FIELD: &str = "nested_cache_key";
 
         let (base_url, requests) = serve(SCRIPT);
         let host = Url::parse(&base_url)
@@ -2548,14 +2578,21 @@ mod tests {
             .to_owned();
         unsafe { std::env::set_var(ENV_VAR, KEY) };
         let mut reg = registration(slug);
-        reg.decl.codec = Some(protocol);
-        reg.decl.base_url = Some(base_url);
-        reg.decl.net_hosts = vec![host];
-        reg.decl.api_key_env = Some(ENV_VAR.to_string());
-        reg.decl.session_id = Some(SessionCarrier {
-            headers: SESSION_HEADERS.map(Cow::Borrowed).to_vec().into(),
-            body_field: Some(Cow::Borrowed(SESSION_FIELD)),
+        let mut authored = serde_json::json!({
+            "slug": slug,
+            "display_name": DISPLAY_NAME,
+            "codec": protocol,
+            "base_url": base_url,
+            "api_key_env": ENV_VAR,
+            "models": reg.decl.models,
         });
+        let carriers_value: Value = serde_json::from_str(carriers).unwrap();
+        authored
+            .as_object_mut()
+            .unwrap()
+            .extend(carriers_value.as_object().unwrap().clone());
+        reg.decl = serde_json::from_value(authored).unwrap();
+        reg.decl.net_hosts = vec![host];
         register_loaded(reg).unwrap();
 
         let provider = create(slug, Timeouts::default()).unwrap();
@@ -2578,18 +2615,25 @@ mod tests {
         let [request] = recorded.as_slice() else {
             panic!("{MISSING_SESSION}");
         };
+        let carries_session = carriers != EMPTY_TOP_LEVEL_CARRIER;
         for header in SESSION_HEADERS {
+            let expected = (carries_session
+                && (carriers != NESTED_STRING_CARRIER || header == SESSION_HEADERS[0]))
+                .then_some(session.as_str());
             assert_eq!(
                 request.headers.get(header).map(String::as_str),
-                Some(session.as_str()),
+                expected,
                 "{MISSING_SESSION}"
             );
         }
+        let body = request.json();
         assert_eq!(
-            request.json()[SESSION_FIELD],
-            session.as_str(),
+            body.get(SESSION_FIELD).and_then(Value::as_str),
+            carries_session.then_some(session.as_str()),
             "{MISSING_SESSION}"
         );
+        assert!(!request.headers.contains_key(NESTED_HEADER));
+        assert!(body.get(NESTED_FIELD).is_none());
     }
 
     /// Only an origin the user or maki chose skips the side-call guard, never
@@ -3157,7 +3201,37 @@ mod tests {
         reg.hooks.build_body = Some(Arc::new(PanicHook));
     }
 
-    /// The table the chat codec reads, on a codec that would read none of it.
+    #[test_case(serde_json::json!({}), true ; "empty")]
+    #[test_case(serde_json::json!({"headers": {"x-client": "maki"}}), true ; "static_headers")]
+    #[test_case(serde_json::json!({"usage_cost": false}), true ; "no_usage_cost")]
+    #[test_case(serde_json::json!({"session_id": {"header": "x-affinity"}}), true ; "nested_session_id")]
+    #[test_case(serde_json::json!({"usage_cost": true}), false ; "usage_cost")]
+    #[test_case(serde_json::json!({"max_tokens_field": "max_tokens"}), false ; "max_tokens")]
+    #[test_case(serde_json::json!({"include_stream_usage": false}), false ; "stream_usage")]
+    #[test_case(serde_json::json!({"thinking": {"dialect": "standard"}}), false ; "thinking")]
+    #[test_case(serde_json::json!({"extra_body": {}}), false ; "extra_body")]
+    #[test_case(serde_json::json!({"thinking_overrides": {"model": "yes"}}), false ; "thinking_overrides")]
+    fn responses_wire_validation(options: Value, accepted: bool) {
+        let wire = serde_json::from_value(options).unwrap();
+        let decl = ProviderDecl {
+            codec: Some(Protocol::OpenaiResponses),
+            openai: Some(wire),
+            ..ProviderDecl::default()
+        };
+        let result = target_of(&decl, &ProviderHooks::default());
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(RegisterError::Unsupported {
+                    option: OPENAI_OPTION,
+                    ..
+                })
+            ));
+        }
+    }
+
     fn openai_wire_on_anthropic(reg: &mut Registration) {
         reg.decl.codec = Some(Protocol::Anthropic);
         reg.decl.openai = Some(OpenAiWire::default());

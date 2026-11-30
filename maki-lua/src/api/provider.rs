@@ -702,7 +702,9 @@ fn is_selected(_lua: &Lua, #[ctx] owner: crate::api::Owner, slug: String) -> Lua
 ///           the model table when `models` is empty.
 ///   `system_prefix` (string) Text prepended to the system prompt. The
 ///           `google` codec refuses it.
-///   `openai` (table) Options for `codec = "openai"`, all optional:
+///   `openai` (table) Optional wire options for `codec = "openai"`.
+///           `codec = "openai-responses"` accepts only `headers` and
+///           `session_id`. It refuses the other options below.
 ///     `max_tokens_field` (string) Body field carrying the output cap.
 ///             Defaults to `max_tokens`.
 ///     `include_stream_usage` (boolean) Ask for usage on the stream.
@@ -720,17 +722,33 @@ fn is_selected(_lua: &Lua, #[ctx] owner: crate::api::Owner, slug: String) -> Lua
 ///               `"reasoning.effort"`. Defaults to `reasoning_effort`.
 ///       `requires_support` (boolean) Send effort only to models that
 ///               support thinking. Defaults to `false`.
-///     `headers` (table) Sent with every request. A header the credentials
-///             set wins. `host`, `content-length`, `transfer-encoding` and
+///     `headers` (table) Static headers for model requests. A header the
+///             credentials set wins, regardless of letter case.
+///             `host`, `content-length`, `transfer-encoding` and
 ///             `connection` are refused.
 ///     `extra_body` (table) Merged into every request body.
+///     `session_id` (table) Sends the actual request's session id.
+///             `header` accepts a string or a list of header names, such as
+///             `{ header = { "session-id", "x-client-request-id" } }`.
+///             The string form `{ header = "x-affinity" }` remains valid.
+///             All listed headers carry the same id. Duplicate names fail
+///             registration, regardless of letter case. Header restrictions
+///             match `headers` above. A listed header replaces one the
+///             credentials set.
+///             `body_field` names a top-level field, such as
+///             `{ body_field = "prompt_cache_key" }`. Both options can coexist.
+///             Maki uses the session attached to each request, including
+///             subagent requests, rather than the focused UI session.
+///             Without a request session, Maki adds no session carrier.
+///             The body hook runs after Maki adds the body field.
 ///     `thinking_overrides` (table) Model id prefix to `"no"`, `"yes"` or
 ///             `"required"`, overriding the model table. Longest prefix wins.
 ///   `session_id` (table) Sends the session id with every request, as
 ///           `{ headers = { "x-affinity" } }`,
 ///           `{ body_field = "prompt_cache_key" }`, or both at once. A
 ///           listed header replaces one the credentials set. The `google`
-///           codec refuses it.
+///           codec refuses it. When set, this replaces `openai.session_id`
+///           entirely, even when empty.
 ///   `models` (table) Static model rows, read once at registration. They
 ///            describe models and add to the runtime list. See
 ///            [model rows](/docs/providers/#model-rows).
@@ -753,7 +771,10 @@ fn is_selected(_lua: &Lua, #[ctx] owner: crate::api::Owner, slug: String) -> Lua
 ///            send `"none"` for off or `false` to send nothing.
 ///   `build_body` (function) `function(ctx, body, model, opts)` returning
 ///            the body to send. `opts.thinking` is the rendered effort level,
-///            nil when thinking is off. `openai` codecs only.
+///            nil when thinking is off. Only `codec = "openai"` and
+///            `codec = "openai-responses"` accept this hook.
+///            For Responses, the hook must set any required reasoning fields
+///            from `opts.thinking`. The cache options do not set them.
 ///   `map_error` (function) `function(ctx, status, message)` returning
 ///            `{ status = ..., message = ... }`, or nil to keep the error.
 ///            Retryability follows the returned status.

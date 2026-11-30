@@ -590,12 +590,13 @@ fn todo_editor_updates_shared_list_and_rejects_stale_changes() {
     host.load_source(TODO_TOOL, TODO_SRC).unwrap();
     host.load_source(
         "todo_editor_test",
-        r#"
+        &r#"
 local function event(name, data)
   maki.api.exec_autocmds(name, { data = data })
   return data
 end
 local sid, task = "01965087-4c71-7f00-8000-000000000000", "main"
+event("TaskFocusChanged", { session_id = sid, id = task })
 local first = event("TodoRead", { session_id = sid, task_id = task })
 assert(first.revision == 0 and #first.items == 0)
 local update = event("TodoUpdate", {
@@ -620,7 +621,8 @@ assert(invalid.error)
 event("TurnEnd", { session_id = sid })
 assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content == "user edit",
   "turn end must preserve a user edit")
-"#,
+"#
+        .replace(SESSION_ID, &session_ref().id().to_string()),
     )
     .unwrap();
     let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
@@ -638,7 +640,7 @@ assert(event("TodoRead", { session_id = sid, task_id = task }).items[1].content 
 
     host.load_source(
         "todo_after_agent_update",
-        r#"
+        &r#"
 local sid, task = "01965087-4c71-7f00-8000-000000000000", "main"
 local function event(name, data)
   maki.api.exec_autocmds(name, { data = data })
@@ -669,9 +671,49 @@ event("TodoUpdate", {
 })
 event("SessionEnd", { session_id = sid })
 assert(#event("TodoRead", { session_id = sid, task_id = task }).items == 0)
+"#
+        .replace(SESSION_ID, &session_ref().id().to_string()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn todo_editor_cannot_recreate_an_ended_sessions_empty_panel() {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(TODO_TOOL, TODO_SRC).unwrap();
+    host.load_source(
+        "todo_ended_session_test",
+        r#"
+local STALE_ERROR = "Todos changed; reopen the editor"
+local function event(name, data)
+  maki.api.exec_autocmds(name, { data = data })
+  return data
+end
+local sid, task = "01965087-4c71-7f00-8000-000000000000", "main"
+event("TaskFocusChanged", { session_id = sid, id = task })
+local opened = event("TodoRead", { session_id = sid, task_id = task })
+assert(opened.revision == 0 and #opened.items == 0)
+event("SessionEnd", { session_id = sid })
+local update = event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = opened.revision,
+  items = { { content = "late edit", status = "pending" } },
+})
+assert(update.error == STALE_ERROR)
+local ended = event("TodoRead", { session_id = sid, task_id = task })
+assert(#ended.items == 0)
+local retry = event("TodoUpdate", {
+  session_id = sid, task_id = task, revision = ended.revision,
+  items = { { content = "retry after end", status = "pending" } },
+})
+assert(retry.error == STALE_ERROR)
 "#,
     )
     .unwrap();
+
+    let opened = host.ui_action_rx().drain().any(
+        |action| matches!(action, UiAction::OpenWin { config, .. } if config.split == Split::Panel),
+    );
+    assert!(!opened, "an ended session must not regain a todo panel");
 }
 
 /// Each tab gets a panel of its own. The plugin used to share one window, and

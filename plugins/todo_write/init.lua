@@ -235,7 +235,7 @@ maki.api.create_autocmd("TodoUpdate", {
     end
     local s = sessions[sid]
     local current = s and s.revisions[task] or 0
-    if data.revision ~= current then
+    if not s or data.revision ~= current then
       data.error = "Todos changed; reopen the editor"
       return
     end
