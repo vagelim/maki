@@ -847,7 +847,7 @@ impl MessagesPanel {
         } else {
             layout.clamp(self.scroll.min(bottom))
         };
-        let boundaries = self
+        let mut boundaries = self
             .cache
             .segments()
             .iter()
@@ -862,7 +862,7 @@ impl MessagesPanel {
                 .map(|pos| pos.min(bottom))
                 .find(|pos| *pos > top)
         } else {
-            boundaries.filter(|pos| *pos < top).next_back()
+            boundaries.rfind(|pos| *pos < top)
         };
         let Some(target) = target else {
             return false;

@@ -5633,7 +5633,11 @@ fn acp_rejects_shell_before_execution_and_still_accepts_text(text: &str) {
     assert!(type_and_submit(&mut app, text).is_empty());
     assert!(app.shell.active_ids().is_empty());
     assert!(app.shell.drain_results().is_empty());
-    assert!(type_and_submit(&mut app, "hello").iter().any(|action| matches!(action, Action::SendMessage(_))));
+    assert!(
+        type_and_submit(&mut app, "hello")
+            .iter()
+            .any(|action| matches!(action, Action::SendMessage(_)))
+    );
 }
 
 fn build_rewind_app() -> App {
